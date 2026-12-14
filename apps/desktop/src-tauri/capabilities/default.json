@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability permissions for LeadBridge desktop client",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "updater:default",
+    "process:allow-restart",
+    "gateway:allow-status",
+    "gateway:allow-pair",
+    "gateway:allow-start",
+    "gateway:allow-stop",
+    "gateway:allow-unpair",
+    "gateway:allow-set-consent",
+    "gateway:allow-device-name",
+    "gateway:allow-indiamart-login"
+  ]
+}

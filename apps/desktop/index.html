@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>LeadBridge — Automated Lead Management</title>
+    <meta name="theme-color" content="#00d4ff" />
+    <script>
+      (function () {
+        var t = localStorage.getItem('leadbridge_theme') || 'dark';
+        document.documentElement.setAttribute('data-theme', t);
+      })();
+    </script>
+    <style>
+      html, body { margin: 0; min-height: 100%; background: #080c10; }
+      #startup-splash {
+        position: fixed; inset: 0; z-index: 9999; display: grid; place-items: center;
+        background: radial-gradient(circle at 50% 42%, #102331 0%, #080c10 58%);
+        color: #e8eef4; font-family: -apple-system, BlinkMacSystemFont, Inter, 'Segoe UI', sans-serif;
+        transition: opacity 0.25s ease;
+      }
+      #startup-splash.is-ready { opacity: 0; pointer-events: none; }
+      .startup-splash__content { display: grid; justify-items: center; gap: 16px; }
+      .startup-splash__mark {
+        width: 72px; height: 72px; display: grid; place-items: center;
+        border-radius: 20px; background: linear-gradient(135deg, rgba(0, 212, 255, 0.2), rgba(0, 229, 160, 0.14));
+        border: 1px solid rgba(0, 212, 255, 0.35);
+        box-shadow: 0 0 42px rgba(0, 212, 255, 0.22);
+      }
+      .startup-splash__name {
+        font-size: 15px; font-weight: 700; letter-spacing: 0.22em; text-indent: 0.22em;
+      }
+      .startup-splash__status {
+        color: #8899aa; font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="startup-splash" role="status" aria-label="Loading LeadBridge">
+      <div class="startup-splash__content">
+        <div class="startup-splash__mark">
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#00d4ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="M9 12l2 2 4-4" stroke="#00e5a0"/>
+          </svg>
+        </div>
+        <div class="startup-splash__name">LEADBRIDGE</div>
+        <div class="startup-splash__status">Starting workspace</div>
+      </div>
+    </div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/tunnel-proto",
+  "crates/gateway-service",
+  "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[patch.crates-io]
+tauri-winres = { path = "crates/tauri-winres-patch" }

@@ -1,0 +1,1039 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LeadBridge Commercial Admin Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --surface: #121a2b;
+      --surface-2: #182338;
+      --border: #25344f;
+      --text: #eef3fb;
+      --muted: #93a4bf;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .hidden { display: none !important; }
+    .container { max-width: 1360px; margin: 0 auto; padding: 20px; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; padding: 14px 20px; background: var(--surface);
+      border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px;
+      border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--surface-2);
+      border: 1px solid var(--border); color: var(--muted);
+    }
+    .badge.ok { color: #34d399; border-color: rgba(16,185,129,0.4); background: rgba(16,185,129,0.12); }
+    .badge.err { color: #f87171; border-color: rgba(239,68,68,0.4); background: rgba(239,68,68,0.12); }
+    .badge.warn { color: #fbbf24; border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.12); }
+    .badge.accent { color: #93c5fd; border-color: rgba(59,130,246,0.4); background: rgba(59,130,246,0.14); }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 18px; margin-bottom: 18px;
+    }
+    .grid-kpi {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px; margin-bottom: 18px;
+    }
+    .kpi-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-val { font-size: 28px; font-weight: 700; margin: 6px 0 4px; }
+    .kpi-sub { font-size: 12px; color: var(--muted); }
+    .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    h3 { margin: 0 0 10px; font-size: 14px; }
+    input, select, textarea {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font-size: 13px; outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    button {
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+      padding: 7px 12px; border-radius: 8px; font-size: 12px; font-weight: 600;
+      cursor: pointer; transition: 0.15s ease;
+    }
+    button:hover { filter: brightness(1.12); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.ok { background: var(--ok); border-color: var(--ok); color: #052e16; }
+    button.danger { background: var(--err); border-color: var(--err); color: #fff; }
+    button.tiny { padding: 4px 8px; font-size: 11px; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .mono { font-family: var(--mono); font-size: 11.5px; }
+    .muted { color: var(--muted); }
+    .login-wrap {
+      max-width: 420px; margin: 90px auto; background: var(--surface);
+      border: 1px solid var(--border); border-radius: 14px; padding: 26px;
+    }
+    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+    .field label { font-size: 12px; color: var(--muted); }
+    .banner {
+      padding: 10px 12px; border-radius: 8px; font-size: 12.5px; margin-bottom: 14px;
+      border: 1px solid var(--border); background: var(--surface-2);
+    }
+    .banner.err { border-color: rgba(239,68,68,0.5); background: rgba(239,68,68,0.12); color: #fca5a5; }
+    .banner.ok { border-color: rgba(16,185,129,0.5); background: rgba(16,185,129,0.12); color: #6ee7b7; }
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .plans-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+    .plan-box { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(4,7,14,0.75);
+      display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+    }
+    .modal {
+      width: min(860px, 100%); max-height: 92vh; overflow-y: auto;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 20px;
+    }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; min-height: 28px; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px;
+      border-radius: 999px; font-size: 12px; background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .chip button {
+      border: none; background: transparent; color: #f87171; padding: 0 2px; font-size: 13px; line-height: 1;
+    }
+    .split-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+    .progress { height: 6px; background: var(--bg); border-radius: 999px; overflow: hidden; margin-top: 4px; width: 110px; }
+    .progress > div { height: 100%; background: var(--accent); }
+    .scroll-table { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>LeadBridge Commercial Admin</span>
+      <span class="badge accent">Subscription &amp; Lead Control</span>
+    </div>
+    <div id="topbarActions" class="row hidden">
+      <button id="refreshAllBtn" type="button">Refresh Dashboard</button>
+      <button id="logoutBtn" type="button">Sign Out</button>
+    </div>
+  </header>
+
+  <main id="loginSection" class="login-wrap">
+    <h2>Admin Sign In</h2>
+    <p class="muted" style="font-size:12.5px;margin-top:0">
+      Enter your server <code>LEADBRIDGE_ADMIN_SECRET</code> to manage commercial users, plans, lead limits, and client keywords.
+    </p>
+    <div id="loginError" class="banner err hidden"></div>
+    <form id="loginForm">
+      <div class="field">
+        <label for="adminSecretInput">Admin Secret</label>
+        <input id="adminSecretInput" type="password" placeholder="LEADBRIDGE_ADMIN_SECRET" required />
+      </div>
+      <button type="submit" class="primary" style="width:100%">Unlock Admin Dashboard</button>
+    </form>
+  </main>
+
+  <main id="dashboardSection" class="container hidden">
+    <div id="globalNotice" class="banner ok hidden"></div>
+    <div id="globalError" class="banner err hidden"></div>
+
+    <section class="grid-kpi">
+      <div class="kpi-card">
+        <div class="kpi-label">Leads Taken (1 Day)</div>
+        <div id="kpi1d" class="kpi-val">0</div>
+        <div id="kpi1dSub" class="kpi-sub">Bought in last 24h</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Leads Taken (7 Days)</div>
+        <div id="kpi7d" class="kpi-val">0</div>
+        <div id="kpi7dSub" class="kpi-sub">Bought in last 7 days</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Leads Taken (1 Month)</div>
+        <div id="kpi1m" class="kpi-val">0</div>
+        <div id="kpi1mSub" class="kpi-sub">Bought in last 30 days</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Users (Active / Unactivated)</div>
+        <div id="kpiUsers" class="kpi-val">0 / 0</div>
+        <div id="kpiUsersSub" class="kpi-sub">0 total accounts</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Live Gateways / Paused</div>
+        <div id="kpiGateways" class="kpi-val">0</div>
+        <div id="kpiGatewaysSub" class="kpi-sub">0 capture paused</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row-between" style="margin-bottom:12px">
+        <h2>Subscription Plans (1 Month / 3 Months / 6 Months / 1 Year)</h2>
+        <button id="newPlanBtn" type="button" class="primary">+ Create / Update Plan</button>
+      </div>
+      <div id="plansGrid" class="plans-grid"></div>
+    </section>
+
+    <section class="card">
+      <div class="row-between" style="margin-bottom:12px">
+        <h2>Users, Subscriptions &amp; Lead Quotas</h2>
+        <div class="row">
+          <div class="tabs">
+            <button type="button" class="tab active" data-filter="all">All</button>
+            <button type="button" class="tab" data-filter="active">Active</button>
+            <button type="button" class="tab" data-filter="inactive">Unactivated</button>
+            <button type="button" class="tab" data-filter="paused">Paused</button>
+          </div>
+          <input id="userSearchInput" type="search" placeholder="Search email, name, UID, GLID..." />
+        </div>
+      </div>
+      <div class="scroll-table">
+        <table>
+          <thead>
+            <tr>
+              <th>User &amp; Firebase UID</th>
+              <th>Status</th>
+              <th>Plan &amp; Duration</th>
+              <th>Subscription Quota</th>
+              <th>Leads (1D / 7D / 1M)</th>
+              <th>IndiaMART &amp; Gateway</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="usersTbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>30-Day App Lead Breakdown (1 Month History)</h2>
+      <div class="scroll-table">
+        <table>
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Bought</th>
+              <th>Dry Run</th>
+              <th>Rejected</th>
+              <th>Failed</th>
+              <th>Total Processed</th>
+            </tr>
+          </thead>
+          <tbody id="daysTbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Plan Editor Modal -->
+  <div id="planModal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:480px">
+      <div class="row-between" style="margin-bottom:12px">
+        <h2 id="planModalTitle" style="margin:0">Create Subscription Plan</h2>
+        <button type="button" class="closeModalBtn">Close</button>
+      </div>
+      <form id="planForm">
+        <input type="hidden" id="planIdInput" />
+        <div class="field">
+          <label for="planNameInput">Plan Name</label>
+          <input id="planNameInput" required placeholder="e.g. Growth 3 Months" />
+        </div>
+        <div class="field">
+          <label for="planDurationInput">Duration Option</label>
+          <select id="planDurationInput">
+            <option value="1m">1 Month (30 Days)</option>
+            <option value="3m">3 Months (90 Days)</option>
+            <option value="6m">6 Months (180 Days)</option>
+            <option value="1y">1 Year (365 Days)</option>
+          </select>
+        </div>
+        <div class="split-2">
+          <div class="field">
+            <label for="planMaxLeadsInput">Max Leads in Subscription (0 = Unlimited)</label>
+            <input id="planMaxLeadsInput" type="number" min="0" value="300" />
+          </div>
+          <div class="field">
+            <label for="planDailyInput">Daily Lead Cap (0 = No Admin Cap)</label>
+            <input id="planDailyInput" type="number" min="0" value="15" />
+          </div>
+        </div>
+        <div class="row-between" style="margin-top:12px">
+          <button type="button" class="closeModalBtn">Cancel</button>
+          <button type="submit" class="primary">Save Plan</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Activate / Assign Subscription Modal -->
+  <div id="subModal" class="modal-backdrop hidden">
+    <div class="modal" style="max-width:540px">
+      <div class="row-between" style="margin-bottom:12px">
+        <h2 style="margin:0">Activate / Assign User Subscription</h2>
+        <button type="button" class="closeModalBtn">Close</button>
+      </div>
+      <div id="subUserLabel" class="banner" style="font-size:12px"></div>
+      <form id="subForm">
+        <input type="hidden" id="subUidInput" />
+        <div class="field">
+          <label for="subPresetSelect">Select Subscription Plan Preset (Optional)</label>
+          <select id="subPresetSelect"></select>
+        </div>
+        <div class="split-2">
+          <div class="field">
+            <label for="subPlanNameInput">Plan Label</label>
+            <input id="subPlanNameInput" required value="Monthly Starter (1 Month)" />
+          </div>
+          <div class="field">
+            <label for="subDurationSelect">Subscription Duration</label>
+            <select id="subDurationSelect">
+              <option value="1m">1 Month</option>
+              <option value="3m">3 Months</option>
+              <option value="6m">6 Months</option>
+              <option value="1y">1 Year</option>
+            </select>
+          </div>
+        </div>
+        <div class="split-2">
+          <div class="field">
+            <label for="subMaxLeadsInput">Subscription Lead Limit (0 = Unlimited)</label>
+            <input id="subMaxLeadsInput" type="number" min="0" value="300" />
+          </div>
+          <div class="field">
+            <label for="subDailyLimitInput">Daily Lead Cap (0 = No Cap)</label>
+            <input id="subDailyLimitInput" type="number" min="0" value="15" />
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:12px">
+          <label class="row" style="font-size:12.5px">
+            <input id="subResetPeriodChk" type="checkbox" checked />
+            Start new subscription period from today
+          </label>
+        </div>
+        <div class="row-between">
+          <button type="button" class="closeModalBtn">Cancel</button>
+          <button type="submit" class="ok">Activate &amp; Apply Subscription</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- User Lead Control & Client Keyword Manager Modal -->
+  <div id="controlsModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="row-between" style="margin-bottom:12px">
+        <h2 style="margin:0">Lead Controls, Client Keywords &amp; History</h2>
+        <button type="button" class="closeModalBtn">Close</button>
+      </div>
+      <div id="controlsUserBanner" class="banner"></div>
+
+      <div class="split-2" style="margin-bottom:16px">
+        <div class="card" style="margin:0">
+          <h3>Quota &amp; Capture Locks</h3>
+          <div class="field">
+            <label for="ctrlSubLimit">Subscription Max Leads (0 = Unlimited)</label>
+            <input id="ctrlSubLimit" type="number" min="0" />
+          </div>
+          <div class="field">
+            <label for="ctrlDailyLimit">Daily Admin Lead Cap (0 = User Default)</label>
+            <input id="ctrlDailyLimit" type="number" min="0" />
+          </div>
+          <label class="row" style="margin-bottom:8px;font-size:12.5px">
+            <input id="ctrlPausedChk" type="checkbox" />
+            Pause lead capture for this user
+          </label>
+          <label class="row" style="margin-bottom:8px;font-size:12.5px">
+            <input id="ctrlLockChk" type="checkbox" />
+            Lock client filters &amp; keywords (prevent client edits)
+          </label>
+          <label class="row" style="margin-bottom:12px;font-size:12.5px">
+            <input id="ctrlAutopilotChk" type="checkbox" />
+            Autopilot Running
+          </label>
+          <button id="saveControlsBtn" type="button" class="primary">Save Controls &amp; Sync Client</button>
+        </div>
+
+        <div class="card" style="margin:0">
+          <h3>User App Lead Stats</h3>
+          <div id="ctrlStatsBox" class="mono" style="line-height:1.8"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Client Keywords Manager (Live Synced to Desktop &amp; Gateway)</h3>
+        <div id="kwModalMsg" class="banner ok hidden"></div>
+        <div id="kwModalErr" class="banner err hidden"></div>
+        <div class="field">
+          <label for="addKwInput">Add Client Target Keywords (comma/newline list, or upload Excel with column heading &ldquo;keyword&rdquo;)</label>
+          <div class="row">
+            <input id="addKwInput" style="flex:1" placeholder="e.g. hydraulic pump, cnc machine, industrial valve" />
+            <input id="kwExcelInput" type="file" accept=".xlsx,.xls,.xlsm,.ods,.csv" class="hidden" />
+            <button id="uploadKwExcelBtn" type="button">Upload Excel</button>
+            <button id="addKwBtn" type="button" class="primary">Add Keywords</button>
+            <button id="clearKwBtn" type="button" class="danger tiny">Clear All</button>
+          </div>
+        </div>
+        <div id="kwChips" class="chips"></div>
+
+        <div class="split-2" style="margin-top:16px">
+          <div>
+            <div class="field">
+              <label for="addNegKwInput">Negative Keywords (Exclude Leads Containing)</label>
+              <div class="row">
+                <input id="addNegKwInput" style="flex:1" placeholder="e.g. scrap, used, repair" />
+                <button id="addNegKwBtn" type="button">Add</button>
+              </div>
+            </div>
+            <div id="negKwChips" class="chips"></div>
+          </div>
+          <div>
+            <div class="field">
+              <label for="addCountryInput">Allowed Countries</label>
+              <div class="row">
+                <input id="addCountryInput" style="flex:1" placeholder="e.g. India, United Arab Emirates" />
+                <button id="addCountryBtn" type="button">Add</button>
+              </div>
+            </div>
+            <div id="countryChips" class="chips"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:0">
+        <div class="row-between" style="margin-bottom:10px">
+          <h3 style="margin:0">Recent User Leads</h3>
+          <div class="row">
+            <select id="leadWindowSelect">
+              <option value="1d">Last 1 Day</option>
+              <option value="7d">Last 7 Days</option>
+              <option value="1m" selected>Last 1 Month</option>
+              <option value="all">All Time</option>
+            </select>
+            <select id="leadStatusSelect">
+              <option value="all">All Statuses</option>
+              <option value="bought">Bought</option>
+              <option value="dry_run">Dry Run</option>
+              <option value="rejected">Rejected</option>
+              <option value="failed">Failed</option>
+            </select>
+          </div>
+        </div>
+        <div class="scroll-table" style="max-height:280px">
+          <table>
+            <thead>
+              <tr>
+                <th>Lead Title</th>
+                <th>Country</th>
+                <th>Keyword</th>
+                <th>Status</th>
+                <th>Reason</th>
+                <th>Time</th>
+              </tr>
+            </thead>
+            <tbody id="userLeadsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      overview: null,
+      plans: [],
+      users: [],
+      filter: 'all',
+      search: '',
+      activeControlsUid: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const durationLabels = { '1m': '1 Month', '3m': '3 Months', '6m': '6 Months', '1y': '1 Year', custom: 'Custom' };
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function showNotice(msg, isError = false) {
+      const n = $('globalNotice');
+      const e = $('globalError');
+      n.classList.add('hidden');
+      e.classList.add('hidden');
+      if (!msg) return;
+      const target = isError ? e : n;
+      target.textContent = msg;
+      target.classList.remove('hidden');
+    }
+
+    async function adminFetch(url, opts = {}) {
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      const data = text ? JSON.parse(text) : {};
+      if (!res.ok) {
+        if (res.status === 403 && !url.endsWith('/login')) {
+          setAuthedUI(false);
+        }
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function setAuthedUI(ok) {
+      $('loginSection').classList.toggle('hidden', ok);
+      $('dashboardSection').classList.toggle('hidden', !ok);
+      $('topbarActions').classList.toggle('hidden', !ok);
+    }
+
+    async function loadDashboard() {
+      const [overview, plansRes, usersRes] = await Promise.all([
+        adminFetch('/api/admin/overview'),
+        adminFetch('/api/admin/plans'),
+        adminFetch('/api/admin/users'),
+      ]);
+      state.overview = overview;
+      state.plans = plansRes.plans || [];
+      state.users = usersRes.users || [];
+      renderOverview();
+      renderPlans();
+      renderUsers();
+    }
+
+    function renderOverview() {
+      const o = state.overview || {};
+      $('kpi1d').textContent = String(o.leads1d ?? 0);
+      $('kpi1dSub').textContent = `Dry run: ${o.dryRun1d ?? 0}`;
+      $('kpi7d').textContent = String(o.leads7d ?? 0);
+      $('kpi7dSub').textContent = `Dry run: ${o.dryRun7d ?? 0}`;
+      $('kpi1m').textContent = String(o.leads1m ?? 0);
+      $('kpi1mSub').textContent = `Rejected: ${o.rejected1m ?? 0} · Failed: ${o.failed1m ?? 0}`;
+      $('kpiUsers').textContent = `${o.activeUsers ?? 0} / ${o.unactivatedUsers ?? 0}`;
+      $('kpiUsersSub').textContent = `${o.totalUsers ?? 0} total user(s)`;
+      $('kpiGateways').textContent = String(o.onlineDevices ?? 0);
+      $('kpiGatewaysSub').textContent = `${o.pausedUsers ?? 0} user(s) paused`;
+
+      const tbody = $('daysTbody');
+      tbody.replaceChildren();
+      const days = o.days || [];
+      if (days.length === 0) {
+        const tr = el('tr');
+        const td = el('td', 'muted', 'No leads recorded in the last 30 days.');
+        td.colSpan = 6;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+      for (const d of days) {
+        const tr = el('tr');
+        tr.appendChild(el('td', 'mono', d.day));
+        tr.appendChild(el('td', '', d.bought));
+        tr.appendChild(el('td', 'muted', d.dry_run));
+        tr.appendChild(el('td', 'muted', d.rejected));
+        tr.appendChild(el('td', 'muted', d.failed));
+        tr.appendChild(el('td', '', d.total));
+        tbody.appendChild(tr);
+      }
+    }
+
+    function renderPlans() {
+      const grid = $('plansGrid');
+      grid.replaceChildren();
+      for (const p of state.plans) {
+        const box = el('div', 'plan-box');
+        const head = el('div', 'row-between');
+        head.appendChild(el('strong', '', p.name));
+        head.appendChild(el('span', 'badge accent', durationLabels[p.duration] || p.duration));
+        box.appendChild(head);
+
+        const maxTxt = p.max_leads_subscription > 0 ? `${p.max_leads_subscription} leads` : 'Unlimited leads';
+        const dailyTxt = p.default_daily_limit > 0 ? `${p.default_daily_limit}/day` : 'No admin daily cap';
+        box.appendChild(el('div', 'muted', `${maxTxt} · ${dailyTxt}`));
+
+        const btns = el('div', 'row');
+        btns.style.marginTop = '10px';
+        const editBtn = el('button', 'tiny', 'Edit');
+        editBtn.onclick = () => openPlanModal(p);
+        const delBtn = el('button', 'tiny danger', 'Delete');
+        delBtn.onclick = async () => {
+          try {
+            await adminFetch('/api/admin/plans/' + encodeURIComponent(p.id), { method: 'DELETE' });
+            showNotice(`Deleted plan "${p.name}"`);
+            await loadDashboard();
+          } catch (err) {
+            showNotice(err.message, true);
+          }
+        };
+        btns.appendChild(editBtn);
+        btns.appendChild(delBtn);
+        box.appendChild(btns);
+        grid.appendChild(box);
+      }
+    }
+
+    function renderUsers() {
+      const q = state.search.trim().toLowerCase();
+      const filtered = state.users.filter((u) => {
+        if (state.filter === 'active' && u.subscription_status !== 'active') return false;
+        if (state.filter === 'inactive' && u.subscription_status === 'active') return false;
+        if (state.filter === 'paused' && !u.lead_capture_paused) return false;
+        if (!q) return true;
+        return [u.email, u.name, u.uid, u.account?.glid || '', u.plan || ''].some((s) =>
+          String(s).toLowerCase().includes(q)
+        );
+      });
+
+      const tbody = $('usersTbody');
+      tbody.replaceChildren();
+      if (filtered.length === 0) {
+        const tr = el('tr');
+        const td = el('td', 'muted', 'No users match the active filter.');
+        td.colSpan = 7;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+
+      for (const u of filtered) {
+        const tr = el('tr');
+
+        const tdUser = el('td');
+        tdUser.appendChild(el('div', '', u.name || 'User'));
+        tdUser.appendChild(el('div', 'muted', u.email));
+        tdUser.appendChild(el('div', 'mono muted', u.uid));
+        tr.appendChild(tdUser);
+
+        const tdStatus = el('td');
+        const active = u.subscription_status === 'active';
+        tdStatus.appendChild(el('span', 'badge ' + (active ? 'ok' : 'err'), active ? 'Active' : 'Unactivated'));
+        if (u.lead_capture_paused) {
+          const b = el('span', 'badge warn', 'Paused');
+          b.style.marginLeft = '4px';
+          tdStatus.appendChild(b);
+        }
+        if (u.filters_locked) {
+          const b = el('div', 'badge', 'Filters Locked');
+          b.style.marginTop = '4px';
+          tdStatus.appendChild(b);
+        }
+        tr.appendChild(tdStatus);
+
+        const tdPlan = el('td');
+        tdPlan.appendChild(el('div', '', `${u.plan} (${durationLabels[u.subscription_duration] || u.subscription_duration})`));
+        tdPlan.appendChild(
+          el(
+            'div',
+            'muted',
+            u.subscription_expires_at ? 'Exp: ' + new Date(u.subscription_expires_at).toLocaleDateString() : 'No expiry set'
+          )
+        );
+        tr.appendChild(tdPlan);
+
+        const tdQuota = el('td');
+        const used = u.stats?.leadsSubscription ?? 0;
+        const limit = u.subscription_lead_limit ?? 0;
+        tdQuota.appendChild(el('div', 'mono', limit > 0 ? `${used} / ${limit} leads` : `${used} / Unlimited`));
+        if (u.daily_lead_limit > 0) {
+          tdQuota.appendChild(el('div', 'muted', `Daily cap: ${u.stats?.leads1d ?? 0}/${u.daily_lead_limit}`));
+        }
+        if (limit > 0) {
+          const pWrap = el('div', 'progress');
+          const bar = el('div');
+          bar.style.width = Math.min(100, Math.round((used / limit) * 100)) + '%';
+          pWrap.appendChild(bar);
+          tdQuota.appendChild(pWrap);
+        }
+        tr.appendChild(tdQuota);
+
+        const tdStats = el('td', 'mono');
+        tdStats.textContent = `${u.stats?.leads1d ?? 0} / ${u.stats?.leads7d ?? 0} / ${u.stats?.leads1m ?? 0}`;
+        const kwCount = (u.settings?.keywords || []).length;
+        tdStats.appendChild(el('div', 'muted', `${kwCount} keywords`));
+        tr.appendChild(tdStats);
+
+        const tdAcct = el('td');
+        tdAcct.appendChild(el('div', 'mono', u.account ? `GLID ${u.account.glid}` : 'No IndiaMART linked'));
+        tdAcct.appendChild(el('div', 'muted', `${u.onlineDevices || 0} gateway online`));
+        tr.appendChild(tdAcct);
+
+        const tdActions = el('td');
+        const rowBtns = el('div', 'row');
+        const actBtn = el('button', 'tiny ok', active ? 'Plan / Renew' : 'Activate');
+        actBtn.onclick = () => openSubModal(u);
+        rowBtns.appendChild(actBtn);
+
+        if (active) {
+          const deactBtn = el('button', 'tiny danger', 'Deactivate');
+          deactBtn.onclick = async () => {
+            try {
+              await adminFetch('/api/admin/users/' + encodeURIComponent(u.uid) + '/subscription', {
+                method: 'POST',
+                body: { status: 'inactive', plan: u.plan },
+              });
+              showNotice(`Deactivated ${u.email} — user has been automatically signed out.`);
+              await loadDashboard();
+            } catch (err) {
+              showNotice(err.message, true);
+            }
+          };
+          rowBtns.appendChild(deactBtn);
+        }
+
+        const ctrlBtn = el('button', 'tiny primary', 'Leads & Keywords');
+        ctrlBtn.onclick = () => openControlsModal(u.uid);
+        rowBtns.appendChild(ctrlBtn);
+        tdActions.appendChild(rowBtns);
+        tr.appendChild(tdActions);
+
+        tbody.appendChild(tr);
+      }
+    }
+
+    function openPlanModal(plan = null) {
+      $('planModalTitle').textContent = plan ? 'Edit Subscription Plan' : 'Create Subscription Plan';
+      $('planIdInput').value = plan?.id || '';
+      $('planNameInput').value = plan?.name || '';
+      $('planDurationInput').value = plan?.duration && plan.duration !== 'custom' ? plan.duration : '1m';
+      $('planMaxLeadsInput').value = String(plan?.max_leads_subscription ?? 300);
+      $('planDailyInput').value = String(plan?.default_daily_limit ?? 15);
+      $('planModal').classList.remove('hidden');
+    }
+
+    function openSubModal(user) {
+      $('subUidInput').value = user.uid;
+      $('subUserLabel').textContent = `${user.name} (${user.email}) · UID: ${user.uid}`;
+      const sel = $('subPresetSelect');
+      sel.replaceChildren();
+      const customOpt = el('option', '', 'Custom / Manual Configuration');
+      customOpt.value = '';
+      sel.appendChild(customOpt);
+      for (const p of state.plans) {
+        const opt = el(
+          'option',
+          '',
+          `${p.name} — ${durationLabels[p.duration] || p.duration} (${p.max_leads_subscription > 0 ? p.max_leads_subscription + ' leads' : 'Unlimited'})`
+        );
+        opt.value = p.id;
+        sel.appendChild(opt);
+      }
+      $('subPlanNameInput').value = user.plan && user.plan !== 'pending' ? user.plan : (state.plans[0]?.name || 'Monthly Starter (1 Month)');
+      $('subDurationSelect').value = user.subscription_duration && user.subscription_duration !== 'custom' ? user.subscription_duration : '1m';
+      $('subMaxLeadsInput').value = String(user.subscription_lead_limit || state.plans[0]?.max_leads_subscription || 0);
+      $('subDailyLimitInput').value = String(user.daily_lead_limit || state.plans[0]?.default_daily_limit || 0);
+      $('subResetPeriodChk').checked = user.subscription_status !== 'active';
+      $('subModal').classList.remove('hidden');
+    }
+
+    $('subPresetSelect').onchange = () => {
+      const p = state.plans.find((x) => x.id === $('subPresetSelect').value);
+      if (!p) return;
+      $('subPlanNameInput').value = p.name;
+      $('subDurationSelect').value = p.duration;
+      $('subMaxLeadsInput').value = String(p.max_leads_subscription);
+      $('subDailyLimitInput').value = String(p.default_daily_limit);
+    };
+
+    async function openControlsModal(uid) {
+      state.activeControlsUid = uid;
+      $('kwModalMsg').classList.add('hidden');
+      $('kwModalErr').classList.add('hidden');
+      $('controlsModal').classList.remove('hidden');
+      await reloadUserControlsDrawer();
+    }
+
+    function showKwFeedback(msg, isError = false) {
+      $('kwModalMsg').classList.add('hidden');
+      $('kwModalErr').classList.add('hidden');
+      if (!msg) return;
+      const target = isError ? $('kwModalErr') : $('kwModalMsg');
+      target.textContent = msg;
+      target.classList.remove('hidden');
+    }
+
+    function renderChips(containerId, listName, items) {
+      const wrap = $(containerId);
+      wrap.replaceChildren();
+      if (!items || items.length === 0) {
+        wrap.appendChild(el('span', 'muted', 'None configured'));
+        return;
+      }
+      for (const item of items) {
+        const chip = el('span', 'chip');
+        chip.appendChild(el('span', '', item));
+        const rm = el('button', '', '×');
+        rm.type = 'button';
+        rm.title = 'Remove from client';
+        rm.onclick = async () => {
+          try {
+            await adminFetch('/api/admin/users/' + encodeURIComponent(state.activeControlsUid) + '/keywords', {
+              method: 'DELETE',
+              body: { list: listName, remove: [item] },
+            });
+            showNotice(`Removed "${item}" from client ${listName}.`);
+            await reloadUserControlsDrawer();
+            await loadDashboard();
+          } catch (err) {
+            showNotice(err.message, true);
+          }
+        };
+        chip.appendChild(rm);
+        wrap.appendChild(chip);
+      }
+    }
+
+    async function reloadUserControlsDrawer() {
+      const uid = state.activeControlsUid;
+      if (!uid) return;
+      const win = $('leadWindowSelect').value;
+      const status = $('leadStatusSelect').value;
+      const data = await adminFetch(
+        `/api/admin/users/${encodeURIComponent(uid)}/leads?window=${encodeURIComponent(win)}&status=${encodeURIComponent(status)}`
+      );
+      $('controlsUserBanner').textContent = `${data.name} (${data.email}) · UID: ${data.uid}`;
+      $('ctrlSubLimit').value = String(data.subscription_lead_limit ?? 0);
+      $('ctrlDailyLimit').value = String(data.daily_lead_limit ?? 0);
+      $('ctrlPausedChk').checked = Boolean(data.lead_capture_paused);
+      $('ctrlLockChk').checked = Boolean(data.filters_locked);
+      $('ctrlAutopilotChk').checked = Boolean(data.behavior?.autopilotRunning);
+
+      const s = data.stats || {};
+      $('ctrlStatsBox').textContent =
+        `1 Day Bought:   ${s.leads1d ?? 0} (Dry: ${s.dryRun1d ?? 0})\n` +
+        `7 Days Bought:  ${s.leads7d ?? 0} (Dry: ${s.dryRun7d ?? 0})\n` +
+        `1 Month Bought: ${s.leads1m ?? 0} (Dry: ${s.dryRun1m ?? 0})\n` +
+        `In Period:      ${s.leadsSubscription ?? 0}` +
+        (data.subscription_lead_limit > 0 ? ` / ${data.subscription_lead_limit}` : ' / Unlimited');
+
+      renderChips('kwChips', 'keywords', data.settings?.keywords || []);
+      renderChips('negKwChips', 'negative_keywords', data.settings?.negative_keywords || []);
+      renderChips('countryChips', 'countries', data.settings?.countries || []);
+
+      const lt = $('userLeadsTbody');
+      lt.replaceChildren();
+      if (!data.leads || data.leads.length === 0) {
+        const tr = el('tr');
+        const td = el('td', 'muted', 'No leads found in this window.');
+        td.colSpan = 6;
+        tr.appendChild(td);
+        lt.appendChild(tr);
+        return;
+      }
+      for (const l of data.leads) {
+        const tr = el('tr');
+        tr.appendChild(el('td', '', l.title));
+        tr.appendChild(el('td', '', l.country));
+        tr.appendChild(el('td', 'mono', l.matched_keyword || '-'));
+        tr.appendChild(el('td', '', l.status));
+        tr.appendChild(el('td', 'muted', l.rejection_reason || '-'));
+        tr.appendChild(el('td', 'mono muted', (l.created_at || '').slice(0, 19).replace('T', ' ')));
+        lt.appendChild(tr);
+      }
+    }
+
+    async function addTokens(listName, inputId) {
+      const raw = $(inputId).value.trim();
+      if (!raw || !state.activeControlsUid) return;
+      await adminFetch('/api/admin/users/' + encodeURIComponent(state.activeControlsUid) + '/keywords', {
+        method: 'POST',
+        body: { list: listName, add: raw },
+      });
+      $(inputId).value = '';
+      showNotice(`Added entries to client ${listName}.`);
+      await reloadUserControlsDrawer();
+      await loadDashboard();
+    }
+
+    $('loginForm').onsubmit = async (e) => {
+      e.preventDefault();
+      $('loginError').classList.add('hidden');
+      try {
+        await adminFetch('/api/admin/login', {
+          method: 'POST',
+          body: { secret: $('adminSecretInput').value },
+        });
+        $('adminSecretInput').value = '';
+        setAuthedUI(true);
+        await loadDashboard();
+      } catch (err) {
+        $('loginError').textContent = err.message;
+        $('loginError').classList.remove('hidden');
+      }
+    };
+
+    $('logoutBtn').onclick = async () => {
+      await adminFetch('/api/admin/logout', { method: 'POST' }).catch(() => {});
+      setAuthedUI(false);
+    };
+
+    $('refreshAllBtn').onclick = () => void loadDashboard().catch((err) => showNotice(err.message, true));
+    $('newPlanBtn').onclick = () => openPlanModal();
+    $('userSearchInput').oninput = () => {
+      state.search = $('userSearchInput').value;
+      renderUsers();
+    };
+    for (const tab of document.querySelectorAll('.tab')) {
+      tab.onclick = () => {
+        for (const t of document.querySelectorAll('.tab')) t.classList.remove('active');
+        tab.classList.add('active');
+        state.filter = tab.getAttribute('data-filter') || 'all';
+        renderUsers();
+      };
+    }
+    for (const btn of document.querySelectorAll('.closeModalBtn')) {
+      btn.onclick = () => {
+        $('planModal').classList.add('hidden');
+        $('subModal').classList.add('hidden');
+        $('controlsModal').classList.add('hidden');
+      };
+    }
+
+    $('planForm').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const id = $('planIdInput').value.trim();
+        const body = {
+          name: $('planNameInput').value.trim(),
+          duration: $('planDurationInput').value,
+          max_leads_subscription: Number($('planMaxLeadsInput').value || 0),
+          default_daily_limit: Number($('planDailyInput').value || 0),
+        };
+        if (id) {
+          await adminFetch('/api/admin/plans/' + encodeURIComponent(id), { method: 'PUT', body });
+        } else {
+          await adminFetch('/api/admin/plans', { method: 'POST', body });
+        }
+        $('planModal').classList.add('hidden');
+        showNotice(`Saved subscription plan "${body.name}"`);
+        await loadDashboard();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
+    };
+
+    $('subForm').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const uid = $('subUidInput').value;
+        await adminFetch('/api/admin/users/' + encodeURIComponent(uid) + '/subscription', {
+          method: 'POST',
+          body: {
+            status: 'active',
+            planId: $('subPresetSelect').value || undefined,
+            plan: $('subPlanNameInput').value.trim(),
+            duration: $('subDurationSelect').value,
+            subscription_lead_limit: Number($('subMaxLeadsInput').value || 0),
+            daily_lead_limit: Number($('subDailyLimitInput').value || 0),
+            resetPeriodStart: $('subResetPeriodChk').checked,
+          },
+        });
+        $('subModal').classList.add('hidden');
+        showNotice(`Activated user ${uid} on "${$('subPlanNameInput').value.trim()}"`);
+        await loadDashboard();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
+    };
+
+    $('saveControlsBtn').onclick = async () => {
+      if (!state.activeControlsUid) return;
+      try {
+        await adminFetch('/api/admin/users/' + encodeURIComponent(state.activeControlsUid) + '/lead-controls', {
+          method: 'PUT',
+          body: {
+            subscription_lead_limit: Number($('ctrlSubLimit').value || 0),
+            daily_lead_limit: Number($('ctrlDailyLimit').value || 0),
+            lead_capture_paused: $('ctrlPausedChk').checked,
+            filters_locked: $('ctrlLockChk').checked,
+            behavior: { autopilotRunning: $('ctrlAutopilotChk').checked },
+          },
+        });
+        showNotice('Updated user lead limits, locks, and synced to gateway.');
+        await reloadUserControlsDrawer();
+        await loadDashboard();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
+    };
+
+    $('addKwBtn').onclick = () => void addTokens('keywords', 'addKwInput').catch((err) => showKwFeedback(err.message, true));
+    $('addNegKwBtn').onclick = () => void addTokens('negative_keywords', 'addNegKwInput').catch((err) => showKwFeedback(err.message, true));
+    $('addCountryBtn').onclick = () => void addTokens('countries', 'addCountryInput').catch((err) => showKwFeedback(err.message, true));
+    $('uploadKwExcelBtn').onclick = () => $('kwExcelInput').click();
+    $('kwExcelInput').onchange = async (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!file || !state.activeControlsUid) return;
+      $('uploadKwExcelBtn').disabled = true;
+      showKwFeedback('');
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Could not read Excel file'));
+          reader.readAsDataURL(file);
+        });
+        const res = await adminFetch('/api/admin/users/' + encodeURIComponent(state.activeControlsUid) + '/keywords/excel', {
+          method: 'POST',
+          body: { list: 'keywords', fileName: file.name, fileBase64: dataUrl },
+        });
+        const summary = `Imported ${res.addedCount} keyword(s) from "${res.headerName}" column in ${file.name} (${res.sheetName}${res.skippedCount > 0 ? ', ' + res.skippedCount + ' already present' : ''}).`;
+        showKwFeedback(summary);
+        showNotice(summary);
+        await reloadUserControlsDrawer();
+        await loadDashboard();
+      } catch (err) {
+        showKwFeedback(err.message, true);
+      } finally {
+        $('uploadKwExcelBtn').disabled = false;
+      }
+    };
+    $('clearKwBtn').onclick = async () => {
+      if (!state.activeControlsUid) return;
+      try {
+        await adminFetch('/api/admin/users/' + encodeURIComponent(state.activeControlsUid) + '/keywords', {
+          method: 'DELETE',
+          body: { list: 'keywords', clearAll: true },
+        });
+        showNotice('Cleared all target keywords for client.');
+        await reloadUserControlsDrawer();
+        await loadDashboard();
+      } catch (err) {
+        showNotice(err.message, true);
+      }
+    };
+    $('leadWindowSelect').onchange = () => void reloadUserControlsDrawer();
+    $('leadStatusSelect').onchange = () => void reloadUserControlsDrawer();
+
+    // Check existing session on load
+    adminFetch('/api/admin/session')
+      .then(() => {
+        setAuthedUI(true);
+        return loadDashboard();
+      })
+      .catch(() => setAuthedUI(false));
+  </script>
+</body>
+</html>

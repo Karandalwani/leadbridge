@@ -1,0 +1,25 @@
+{
+  "name": "leadbridge-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "services/backend-relay",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "start": "node scripts/start-dev.mjs",
+    "dev:backend": "npm run dev --workspace=services/backend-relay",
+    "dev:desktop:ui": "npm run dev --workspace=apps/desktop",
+    "dev:desktop": "npm run tauri:dev --workspace=apps/desktop",
+    "build:backend": "npm run build --workspace=services/backend-relay",
+    "build:desktop:ui": "npm run build --workspace=apps/desktop",
+    "test:backend": "npm test --workspace=services/backend-relay",
+    "test:desktop": "npm test --workspace=apps/desktop",
+    "test": "npm run test:backend && npm run test:desktop",
+    "tls:gen": "node scripts/gen-local-tls.mjs",
+    "prepare:sidecar": "node scripts/prepare-sidecar.mjs",
+    "prepare:sidecar:release": "node scripts/prepare-sidecar.mjs --release",
+    "updater:keygen": "node scripts/gen-updater-keys.mjs",
+    "build:commercial": "node scripts/prepare-sidecar.mjs --release && npm run tauri:build --workspace=apps/desktop"
+  }
+}

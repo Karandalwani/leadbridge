@@ -1,0 +1,82 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Project: leadbridge-app
+// Database: (default) (Standard Cloud Firestore)
+//
+// Collection: users
+// Document ID: {uid} (Firebase Auth UID)
+// Authority: Written exclusively by the trusted LeadBridge backend relay
+//   (services/backend-relay/src/firebase.ts) via Google Service Account OAuth2,
+//   which bypasses Security Rules. Clients have zero write or list access.
+// Fields:
+//   - uid: string (required, immutable, matches {uid})
+//   - email: string (required, PII)
+//   - name: string (required, PII)
+//   - subscription_status: string (required, 'active' | 'inactive')
+//   - plan: string (required, e.g. 'pending', 'commercial', 'pro-annual')
+//   - gateway_disabled: bool (required)
+//   - subscription_duration: string (required, '1m' | '3m' | '6m' | '1y' | 'custom')
+//   - subscription_started_at: null | string | timestamp (required, nullable, ISO 8601)
+//   - subscription_expires_at: null | string | timestamp (required, nullable, ISO 8601)
+//   - subscription_lead_limit: int (required, >= 0; 0 = unlimited)
+//   - daily_lead_limit: int (required, >= 0; 0 = unlimited)
+//   - lead_capture_paused: bool (required; admin pause for lead capture)
+//   - filters_locked: bool (required; locks client filter edits when true)
+//   - leads_captured_in_subscription: int (required, >= 0)
+//   - created_at: string (required, immutable, ISO 8601)
+//   - updated_at: string (required, ISO 8601)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Verify caller holds a valid Firebase Auth token.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Verify caller is authenticated and matches the target document UID.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // ===============================================================
+    // Default Deny
+    // ===============================================================
+
+    // Deny all reads and writes on all paths (including any subcollections)
+    // unless explicitly granted below.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Collection Rules: users/{uid}
+    // ===============================================================
+
+    match /users/{uid} {
+      // An authenticated Firebase user may only read (get) their own document.
+      allow get: if isOwner(uid);
+
+      // Clients must never list (prevents user/PII enumeration) or create,
+      // update, or delete users documents (prevents tampering with
+      // subscription_status, plan, gateway_disabled, subscription_duration,
+      // subscription_started_at, subscription_expires_at, subscription_lead_limit,
+      // daily_lead_limit, lead_capture_paused, filters_locked, or
+      // leads_captured_in_subscription).
+      allow list: if false;
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "LeadBridge",
+  "version": "1.0.0",
+  "identifier": "com.leadbridge.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "LeadBridge — IndiaMART AutoPick Gateway",
+        "width": 1280,
+        "height": 840,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:4000 ws://127.0.0.1:4000 https://127.0.0.1:4000 wss://127.0.0.1:4000 http://127.0.0.1:1420 ws://127.0.0.1:1420 http://localhost:1420 ws://localhost:1420 https://*.leadbridge.app wss://*.leadbridge.app; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
+    "externalBin": [
+      "binaries/leadbridge-gateway"
+    ],
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhGNjQwQkQwOTM0MTk4MjgKUldRb21FR1QwQXRrajg2TjJEdXJSZFdJZW1HTWZVOFdEZWRBK2k3cnhUWS9CNUV3eklaL1hxWSsK",
+      "endpoints": [
+        "https://github.com/Karandalwani/leadbridge/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

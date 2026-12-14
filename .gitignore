@@ -1,0 +1,11 @@
+node_modules/
+dist/
+target/
+.data/
+*.log
+.env
+*.vault
+credentials.bin
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/binaries/
+apps/desktop/.data/

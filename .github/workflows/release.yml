@@ -1,0 +1,54 @@
+name: Release Commercial Windows App
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-latest]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build and stage leadbridge-gateway sidecar
+        env:
+          LEADBRIDGE_API_ORIGIN: ${{ vars.LEADBRIDGE_API_ORIGIN || 'https://api.leadbridge.app' }}
+          SAFE_DRY_RUN: ${{ vars.SAFE_DRY_RUN || '0' }}
+        run: node scripts/prepare-sidecar.mjs --release
+
+      - name: Build & sign Tauri installer + updater artifacts
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          LEADBRIDGE_API_ORIGIN: ${{ vars.LEADBRIDGE_API_ORIGIN || 'https://api.leadbridge.app' }}
+          VITE_API_ORIGIN: ${{ vars.LEADBRIDGE_API_ORIGIN || 'https://api.leadbridge.app' }}
+          SAFE_DRY_RUN: ${{ vars.SAFE_DRY_RUN || '0' }}
+        with:
+          projectPath: apps/desktop
+          tagName: v__VERSION__
+          releaseName: 'LeadBridge v__VERSION__'
+          releaseBody: 'Automated LeadBridge release including auto-updater signatures.'
+          releaseDraft: true
+          prerelease: false
