@@ -16,7 +16,7 @@ import { createAdminRouter } from './routes/admin.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createAutopickRouter } from './routes/autopick.js';
 import { createGatewayRouter } from './routes/gateway.js';
-import { createUpdatesRouter } from './routes/updates.js';
+import { createDownloadRouter, createUpdatesRouter } from './routes/updates.js';
 
 export interface BackendServerOptions {
   dataDir?: string;
@@ -74,6 +74,7 @@ export function createLeadBridgeServer(opts: BackendServerOptions = {}) {
   app.use('/api', createAutopickRouter(db, coordinator, sockets, firebase));
   app.use('/api', createGatewayRouter(db, coordinator, firebase));
   app.use('/api', createUpdatesRouter(dataDir));
+  app.use(createDownloadRouter(dataDir));
 
   const selfDir = path.dirname(fileURLToPath(import.meta.url));
   const adminHtmlPath = path.resolve(selfDir, '..', 'public', 'admin.html');

@@ -1895,3 +1895,71 @@ test('ImCoordinator queues bounded page-2 catch-up after a full unseen page and 
   assert.equal(countRow.cnt, 31);
   coord.shutdown();
 });
+
+test('installer upload requires admin secret and serves /download page and binary with sha256', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { createLeadBridgeServer } = await import('../src/app.js');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lb-installer-test-'));
+  const prevSecret = process.env.LEADBRIDGE_ADMIN_SECRET;
+  process.env.LEADBRIDGE_ADMIN_SECRET = 'unit-test-secret';
+  const srv = createLeadBridgeServer({
+    dataDir: tmpDir,
+    dbPath: path.join(tmpDir, 'test.db'),
+    autoPollIntervalMs: 0,
+    enableXmpp: false,
+  });
+
+  await new Promise<void>((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = srv.server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+    const payload = Buffer.alloc(2048, 0x42);
+
+    const noAuth = await fetch(`${base}/api/admin/installer?filename=LeadBridge_1.0.1.exe&version=1.0.1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: payload,
+    });
+    assert.equal(noAuth.status, 403);
+
+    const badExt = await fetch(`${base}/api/admin/installer?filename=evil.bat&version=1.0.1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'x-admin-secret': 'unit-test-secret' },
+      body: payload,
+    });
+    assert.equal(badExt.status, 400);
+
+    const okUpload = await fetch(`${base}/api/admin/installer?filename=LeadBridge_1.0.1_x64-setup.exe&version=1.0.1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'x-admin-secret': 'unit-test-secret' },
+      body: payload,
+    });
+    assert.equal(okUpload.status, 200);
+    const upJson = (await okUpload.json()) as { ok: boolean; meta: { size: number; sha256: string } };
+    assert.equal(upJson.ok, true);
+    assert.equal(upJson.meta.size, 2048);
+
+    const pageRes = await fetch(`${base}/download`);
+    assert.equal(pageRes.status, 200);
+    const html = await pageRes.text();
+    assert.ok(html.includes('LeadBridge_1.0.1_x64-setup.exe'));
+    assert.ok(html.includes(upJson.meta.sha256));
+
+    const binRes = await fetch(`${base}/download/latest`);
+    assert.equal(binRes.status, 200);
+    assert.equal(binRes.headers.get('x-installer-sha256'), upJson.meta.sha256);
+    const gotBuf = Buffer.from(await binRes.arrayBuffer());
+    assert.equal(gotBuf.length, 2048);
+  } finally {
+    srv.coordinator.shutdown();
+    srv.sockets.io.close();
+    srv.server.close();
+    srv.db.db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (prevSecret === undefined) delete process.env.LEADBRIDGE_ADMIN_SECRET;
+    else process.env.LEADBRIDGE_ADMIN_SECRET = prevSecret;
+  }
+});
