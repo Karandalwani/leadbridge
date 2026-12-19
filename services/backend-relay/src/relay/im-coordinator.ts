@@ -1172,6 +1172,20 @@ export class ImCoordinator {
       rateLimitRetrySec: rl && rl.untilMs > Date.now() ? Math.ceil((rl.untilMs - Date.now()) / 1000) : 0,
       adaptiveExtraDelayMs: adaptive?.extraDelayMs ?? 0,
       directCloudArmorBlocked: this.directCloudArmorBlockedUntilMs > Date.now(),
+      xmppStats: this.xmppByUser.get(userId)?.getStats() ?? null,
+      cookieMeta: acct
+        ? (() => {
+            const c = this.db.decryptCookies(acct.cookies_enc);
+            const ch = c.map((x) => `${x.name}=${x.value}`).join('; ');
+            return {
+              count: c.length,
+              hasUserDet: hasUserDetCookie(c),
+              hasImeshVisitor: c.some((x) => x.name === 'ImeshVisitor'),
+              locPref: extractLocPrefFromCookieHeader(ch),
+              imIssExpiringSoon: isImIssExpiringSoon(c),
+            };
+          })()
+        : null,
       lastPoll: this.lastPollDiagByUser.get(userId) ?? null,
     };
   }
@@ -1585,7 +1599,12 @@ export class ImCoordinator {
         });
       },
       onLeads: (leads) => {
-        void this.ingestLiveLeadsForUser(userId, leads, 'xmpp', expectedAccountId).catch(() => {});
+        void this.ingestLiveLeadsForUser(userId, leads, 'xmpp', expectedAccountId).catch((err) => {
+          console.warn('[im-coordinator] XMPP ingest error', {
+            userId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
       },
       onError: (reason) => {
         this.sockets.emitToUser(userId, 'autopick-telemetry', {

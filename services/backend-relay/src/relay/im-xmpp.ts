@@ -123,7 +123,8 @@ function parseMessageBodyChunk(
     }
   }
 
-  raw = raw.replace(/\r?\n/g, '\\n');
+  // Sanitize unescaped control chars (`\n`, `\r`, `\t`, etc.) inside JSON strings from Openfire
+  raw = raw.replace(/\r?\n/g, '\\n').replace(/\t/g, '\\t');
   raw = raw.replace(/"LOGO_TYPE"\s*:\s*"(\{.*?\})"/gs, (_full, inner: string) => {
     try {
       const cleaned = inner.replace(/\\"/g, '"');
@@ -141,8 +142,22 @@ function parseMessageBodyChunk(
   try {
     const parsed = JSON.parse(raw) as unknown;
     collectLeadsFromParsed(parsed, leads);
-  } catch {
-    // Ignore malformed body chunks so remaining stanzas in the frame still parse
+  } catch (err) {
+    // Fallback: try escaping stray ASCII control chars and parsing again
+    try {
+      const sanitized = raw.replace(/[\u0000-\u001f]/g, ' ');
+      const parsed = JSON.parse(sanitized) as unknown;
+      collectLeadsFromParsed(parsed, leads);
+    } catch {
+      console.warn('[im-xmpp] failed parsing message body', {
+        resource,
+        len: raw.length,
+        hasOfrId: raw.includes('ETO_OFR_ID'),
+        error: err instanceof Error ? err.message : String(err),
+        head: raw.slice(0, 160),
+      });
+      throw err;
+    }
   }
 }
 
@@ -176,7 +191,10 @@ export function buildXmppIqResponse(stanza: string): string | null {
   return null;
 }
 
-export function parseBuyLeadStanza(xmlStr: string): IndiaMartLead[] {
+export function parseBuyLeadStanza(
+  xmlStr: string,
+  onParseError?: (info: { resource: string; error: string; head: string }) => void
+): IndiaMartLead[] {
   if (!xmlStr.includes('<message') || !xmlStr.includes('<body')) {
     return [];
   }
@@ -194,7 +212,15 @@ export function parseBuyLeadStanza(xmlStr: string): IndiaMartLead[] {
     const resource = fromMatch?.[1]?.split('/')[1] ?? '';
     for (const bodyMatch of chunk.matchAll(/<body[^>]*>([\s\S]*?)<\/body>/gi)) {
       if (!bodyMatch[1]) continue;
-      parseMessageBodyChunk(bodyMatch[1], resource, leads);
+      try {
+        parseMessageBodyChunk(bodyMatch[1], resource, leads);
+      } catch (err) {
+        onParseError?.({
+          resource,
+          error: err instanceof Error ? err.message : String(err),
+          head: bodyMatch[1].slice(0, 160),
+        });
+      }
     }
   }
 
@@ -227,6 +253,26 @@ export class IndiaMartXmppClient {
   private stopped = false;
   private online = false;
   private backoffMs = 1_500;
+  private connectedAt: string | null = null;
+  private lastRxAt: string | null = null;
+  private lastMessageAt: string | null = null;
+  private rxFrames = 0;
+  private rxMessages = 0;
+  private rxOfrMessages = 0;
+  private parsedLeads = 0;
+  private parseErrors = 0;
+  private reconnects = 0;
+  private lastError: string | null = null;
+  private lastParseError: { resource: string; error: string; head: string; ts: string } | null = null;
+  private recentMessages: Array<{
+    ts: string;
+    resource: string;
+    hasBody: boolean;
+    hasOfrId: boolean;
+    len: number;
+    leadCount: number;
+    countries: string[];
+  }> = [];
 
   constructor(opts: XmppClientOptions) {
     this.glid = opts.glid;
@@ -239,6 +285,24 @@ export class IndiaMartXmppClient {
 
   isOnline(): boolean {
     return this.online;
+  }
+
+  getStats() {
+    return {
+      online: this.online,
+      connectedAt: this.connectedAt,
+      lastRxAt: this.lastRxAt,
+      lastMessageAt: this.lastMessageAt,
+      rxFrames: this.rxFrames,
+      rxMessages: this.rxMessages,
+      rxOfrMessages: this.rxOfrMessages,
+      parsedLeads: this.parsedLeads,
+      parseErrors: this.parseErrors,
+      reconnects: this.reconnects,
+      lastError: this.lastError,
+      lastParseError: this.lastParseError,
+      recentMessages: this.recentMessages.slice(-15),
+    };
   }
 
   getGlid(): string {
@@ -341,6 +405,7 @@ export class IndiaMartXmppClient {
       if (stage === 'bind' && stanza.includes('<iq')) {
         stage = 'ready';
         this.online = true;
+        this.connectedAt = new Date().toISOString();
         this.backoffMs = 1_500;
         for (const initStanza of buildXmppPostBindStanzas()) {
           ws.send(initStanza);
@@ -370,6 +435,8 @@ export class IndiaMartXmppClient {
       }
 
       if (stage === 'ready') {
+        this.rxFrames += 1;
+        this.lastRxAt = new Date().toISOString();
         const iqReply = buildXmppIqResponse(stanza);
         if (iqReply) {
           ws.send(iqReply);
@@ -388,14 +455,48 @@ export class IndiaMartXmppClient {
           return;
         }
 
+        if (stanza.includes('<message')) {
+          this.rxMessages += 1;
+          this.lastMessageAt = new Date().toISOString();
+          const hasOfrId = stanza.includes('ETO_OFR_ID');
+          if (hasOfrId) this.rxOfrMessages += 1;
+          const fromMatch = stanza.match(/\bfrom=["']([^"']+)["']/gi);
+          const lastFrom = fromMatch?.[fromMatch.length - 1] ?? '';
+          const resMatch = lastFrom.match(/\/([^"']+)/);
+          const resource = resMatch?.[1] ?? '';
+          const leads = parseBuyLeadStanza(stanza, (info) => {
+            this.parseErrors += 1;
+            this.lastParseError = { ...info, ts: new Date().toISOString() };
+          });
+          this.parsedLeads += leads.length;
+          this.recentMessages.push({
+            ts: this.lastMessageAt,
+            resource,
+            hasBody: stanza.includes('<body'),
+            hasOfrId,
+            len: stanza.length,
+            leadCount: leads.length,
+            countries: leads.map((l) => String(l.GLUSR_COUNTRY ?? '')).slice(0, 5),
+          });
+          if (this.recentMessages.length > 30) {
+            this.recentMessages = this.recentMessages.slice(-30);
+          }
+          if (leads.length > 0) {
+            this.onLeads(leads);
+          }
+          return;
+        }
+
         const leads = parseBuyLeadStanza(stanza);
         if (leads.length > 0) {
+          this.parsedLeads += leads.length;
           this.onLeads(leads);
         }
       }
     });
 
     ws.on('error', (err) => {
+      this.lastError = err.message;
       this.onError?.(err.message);
     });
 
@@ -409,6 +510,7 @@ export class IndiaMartXmppClient {
         this.ws = null;
       }
       if (this.stopped) return;
+      this.reconnects += 1;
       const delay = this.backoffMs;
       this.backoffMs = Math.min(30_000, this.backoffMs * 2);
       this.reconnectTimer = setTimeout(() => this.connectOnce(), delay);
