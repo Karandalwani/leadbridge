@@ -1579,6 +1579,7 @@ test('parseBuyLeadStanza extracts all offers across multi-message and multi-body
   assert.equal(carbonParsed[0].GLUSR_COUNTRY, 'Australia');
 
   const initStanzas = buildXmppPostBindStanzas();
+  assert.ok(initStanzas.some((s) => s.includes('<priority>127</priority>')));
   assert.ok(initStanzas.some((s) => s.includes('urn:xmpp:carbons:2')));
   assert.ok(initStanzas.some((s) => s.includes('jabber:iq:roster')));
   assert.equal(

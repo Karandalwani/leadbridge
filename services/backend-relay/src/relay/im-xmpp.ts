@@ -164,7 +164,7 @@ function parseMessageBodyChunk(
 export function buildXmppPostBindStanzas(): string[] {
   return [
     '<iq id="_session_auth_2" type="set" xmlns="jabber:client"><session xmlns="urn:xmpp:session"/></iq>',
-    '<presence xmlns="jabber:client"><status>Online</status><priority>5</priority></presence>',
+    '<presence xmlns="jabber:client"><status>Online</status><priority>127</priority></presence>',
     '<iq id="_carbons_enable" type="set" xmlns="jabber:client"><enable xmlns="urn:xmpp:carbons:2"/></iq>',
     '<iq id="_roster_get" type="get" xmlns="jabber:client"><query xmlns="jabber:iq:roster"/></iq>',
   ];
