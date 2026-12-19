@@ -1879,6 +1879,88 @@ test('ImCoordinator drops domestic India leads on ingestion when countries exclu
   db.db.close();
 });
 
+test('GET /api/autopick/live-leads hides pre-existing domestic India rows for export-only accounts', async () => {
+  const srv = await startTestServer({ autoPollIntervalMs: 0, enableXmpp: false });
+  try {
+    srv.db.upsertFirebaseUser({
+      uid: 'usr-exp-only',
+      email: 'exponly@test.local',
+      name: 'Export Only',
+      subscription_status: 'active',
+      plan: 'commercial',
+      syncSubscription: true,
+    });
+    const acct = srv.db.upsertIndiaMartAccount({
+      userId: 'usr-exp-only',
+      glid: '99887700',
+      accountName: 'Export Co',
+      ownerName: 'Owner',
+      cookies: [{ name: 'im_iss', value: 't=tok', domain: '.indiamart.com', path: '/', http_only: true, secure: true }],
+    });
+    srv.db.upsertLead({
+      userId: 'usr-exp-only',
+      accountId: acct.id,
+      lead: {
+        ETO_OFR_ID: 'OLD-IN-1',
+        ETO_OFR_TITLE: 'India Lead',
+        ETO_OFR_DESC: '',
+        ETO_OFR_GLCAT_MCAT_NAME: '',
+        FK_GLCAT_MCAT_ID: '',
+        ETO_OFR_ADDITIONAL_DETAILS: null,
+        ETO_OFR_BUYER_IS_MOB_VERF: 1,
+        ETO_OFR_EMAIL_VERIFIED: 0,
+        BY_LEAD_TYPE: '1',
+        is_whatsapp_active: 0,
+        GLUSR_COUNTRY: 'India',
+        BLDATETIME: '0 sec',
+      },
+      status: 'rejected',
+      rejectionReason: 'country_excluded:India',
+    });
+    srv.db.upsertLead({
+      userId: 'usr-exp-only',
+      accountId: acct.id,
+      lead: {
+        ETO_OFR_ID: 'EXP-US-1',
+        ETO_OFR_TITLE: 'Export Lead',
+        ETO_OFR_DESC: '',
+        ETO_OFR_GLCAT_MCAT_NAME: '',
+        FK_GLCAT_MCAT_ID: '',
+        ETO_OFR_ADDITIONAL_DETAILS: null,
+        ETO_OFR_BUYER_IS_MOB_VERF: 1,
+        ETO_OFR_EMAIL_VERIFIED: 0,
+        BY_LEAD_TYPE: '1',
+        is_whatsapp_active: 0,
+        GLUSR_COUNTRY: 'USA',
+        BLDATETIME: '0 sec',
+      },
+      status: 'incoming',
+    });
+    srv.db.updateUserSettings('usr-exp-only', {
+      ...((await import('../src/db.js')).DEFAULT_FILTER_SETTINGS),
+      countries: ['USA', 'United States'],
+      skip_domestic: false,
+      skip_foreign: false,
+    });
+    const token = srv.db.createSession('usr-exp-only');
+    const resp = await fetch(`${srv.baseUrl}/api/autopick/live-leads?lastCursorA=0&lastCursorB=0`, {
+      headers: { 'x-session-token': token },
+    });
+    assert.equal(resp.status, 200);
+    const json = (await resp.json()) as { leads: Array<{ ofr_id: string }> };
+    assert.deepEqual(
+      json.leads.map((l) => l.ofr_id),
+      ['EXP-US-1']
+    );
+  } finally {
+    srv.coordinator.shutdown();
+    srv.sockets.io.close();
+    srv.server.close();
+    srv.db.db.close();
+    fs.rmSync(srv.tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('ImCoordinator queues bounded page-2 catch-up after a full unseen page and resets once caught up', async () => {
   const { LocalDatabase } = await import('../src/db.js');
   const { ImCoordinator } = await import('../src/relay/im-coordinator.js');

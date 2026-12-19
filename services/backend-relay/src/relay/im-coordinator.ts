@@ -205,6 +205,8 @@ export class ImCoordinator {
   private readonly accountPollTickById = new Map<string, number>();
   private readonly emptyCatalogStreakByAccount = new Map<string, number>();
   private readonly lastCatalogPollTickByAccount = new Map<string, number>();
+  private readonly emptyForeignRelevantStreakByAccount = new Map<string, number>();
+  private readonly lastForeignRelevantPollTickByAccount = new Map<string, number>();
   private readonly pendingCatchupPageByAccountFeed = new Map<string, number>();
   private readonly lastForeignPollAtByAccount = new Map<string, number>();
   private readonly initialPollDoneByAccount = new Set<string>();
@@ -1935,6 +1937,15 @@ export class ImCoordinator {
             fetchOpts: { start: 1, end: 20, inbox: '', recentFeedMode },
           };
         }
+      } else if (scheduledBgTask?.pref === 'foreign' && scheduledBgTask.fetchOpts?.inbox === 'P') {
+        const emptyRelStreak = this.emptyForeignRelevantStreakByAccount.get(acctRow.id) ?? 0;
+        const lastRelTick = this.lastForeignRelevantPollTickByAccount.get(acctRow.id) ?? -99;
+        if (emptyRelStreak >= 1 && acctTick - lastRelTick < 12) {
+          scheduledBgTask = {
+            pref: 'foreign',
+            fetchOpts: { start: 1, end: 20, inbox: '', recentFeedMode },
+          };
+        }
       }
 
       if (opts?.background && this.usesRealIndiaMartHttp) {
@@ -2216,6 +2227,17 @@ export class ImCoordinator {
             }
           } else {
             this.pendingCatchupPageByAccountFeed.delete(catchupKey);
+          }
+        }
+        if (pref === 'foreign' && fetchOpts?.inbox === 'P') {
+          this.lastForeignRelevantPollTickByAccount.set(acctRow.id, acctTick);
+          if (extractedList.length === 0) {
+            this.emptyForeignRelevantStreakByAccount.set(
+              acctRow.id,
+              (this.emptyForeignRelevantStreakByAccount.get(acctRow.id) ?? 0) + 1
+            );
+          } else {
+            this.emptyForeignRelevantStreakByAccount.set(acctRow.id, 0);
           }
         }
         if (pref === 'catalog') {

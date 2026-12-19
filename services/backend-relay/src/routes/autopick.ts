@@ -12,7 +12,7 @@ import {
   type LeadRecordRow,
   type LocalDatabase,
 } from '../db.js';
-import type { ImCoordinator } from '../relay/im-coordinator.js';
+import { isForeignOnlySettings, type ImCoordinator } from '../relay/im-coordinator.js';
 import type { LiveSocketHub } from '../relay/socket.js';
 import { isCloudArmor403 } from '../relay/tunnel-http.js';
 import type { FilterSettings, PortalCookie } from '../yamux/frames.js';
@@ -576,13 +576,22 @@ export function createAutopickRouter(
       const lastCursorA = Number(req.query.lastCursorA ?? 0) || 0;
       const lastCursorB = Number(req.query.lastCursorB ?? 0) || 0;
       const activeAcctId = db.getActiveAccount(req.user!.id)?.id ?? null;
+      const foreignOnly = isForeignOnlySettings(db.getEffectiveUserSettings(req.user!.id));
 
       const leads = db.db
         .prepare(
-          `SELECT * FROM leads
-           WHERE user_id = ? AND (? IS NULL OR account_id = ?) AND (cursor_a > ? OR (cursor_a = ? AND cursor_b > ?))
-           ORDER BY cursor_a ASC, cursor_b ASC
-           LIMIT 100`
+          foreignOnly
+            ? `SELECT * FROM leads
+               WHERE user_id = ? AND (? IS NULL OR account_id = ?)
+                 AND LOWER(TRIM(country)) NOT IN ('india', 'in')
+                 AND (cursor_a > ? OR (cursor_a = ? AND cursor_b > ?))
+               ORDER BY cursor_a ASC, cursor_b ASC
+               LIMIT 100`
+            : `SELECT * FROM leads
+               WHERE user_id = ? AND (? IS NULL OR account_id = ?)
+                 AND (cursor_a > ? OR (cursor_a = ? AND cursor_b > ?))
+               ORDER BY cursor_a ASC, cursor_b ASC
+               LIMIT 100`
         )
         .all(req.user!.id, activeAcctId, activeAcctId, lastCursorA, lastCursorA, lastCursorB) as unknown as LeadRecordRow[];
 
