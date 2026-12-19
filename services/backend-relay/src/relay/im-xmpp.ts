@@ -264,6 +264,13 @@ export class IndiaMartXmppClient {
   private reconnects = 0;
   private lastError: string | null = null;
   private lastParseError: { resource: string; error: string; head: string; ts: string } | null = null;
+  private recentFrames: Array<{
+    ts: string;
+    tag: string;
+    len: number;
+    hasOfrId: boolean;
+    preview: string;
+  }> = [];
   private recentMessages: Array<{
     ts: string;
     resource: string;
@@ -301,6 +308,7 @@ export class IndiaMartXmppClient {
       reconnects: this.reconnects,
       lastError: this.lastError,
       lastParseError: this.lastParseError,
+      recentFrames: this.recentFrames.slice(-20),
       recentMessages: this.recentMessages.slice(-15),
     };
   }
@@ -437,6 +445,24 @@ export class IndiaMartXmppClient {
       if (stage === 'ready') {
         this.rxFrames += 1;
         this.lastRxAt = new Date().toISOString();
+        const tagMatch = stanza.match(/^<\s*([a-zA-Z0-9:_-]+)/);
+        const scrubbed = stanza
+          .replace(/(?:eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/g, '[JWT]')
+          .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) =>
+            m.endsWith('@chat.indiamart.com') ? m : '[EMAIL]'
+          )
+          .replace(/\b\+?\d[\d\s-]{7,}\d\b/g, '[PHONE]')
+          .slice(0, 180);
+        this.recentFrames.push({
+          ts: this.lastRxAt,
+          tag: tagMatch?.[1] ?? 'unknown',
+          len: stanza.length,
+          hasOfrId: stanza.includes('ETO_OFR_ID'),
+          preview: scrubbed,
+        });
+        if (this.recentFrames.length > 30) {
+          this.recentFrames = this.recentFrames.slice(-30);
+        }
         const iqReply = buildXmppIqResponse(stanza);
         if (iqReply) {
           ws.send(iqReply);
