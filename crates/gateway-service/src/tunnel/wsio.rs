@@ -169,6 +169,7 @@ pub async fn connect_gateway_ws(
         .map_err(|e| format!("invalid bearer token header: {e}"))?;
     req.headers_mut().insert(AUTHORIZATION, auth_val);
 
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let connector = if let Some(ca_path) = tls_ca_cert_path {
         let pem_bytes = fs::read(ca_path).map_err(|e| format!("read tls ca cert '{ca_path}': {e}"))?;
         let mut reader = io::BufReader::new(pem_bytes.as_slice());
@@ -193,8 +194,40 @@ pub async fn connect_gateway_ws(
         None
     };
 
-    let (ws_stream, _resp) = connect_async_tls_with_config(req, None, false, connector)
-        .await
-        .map_err(|e| format!("websocket connect failed: {e}"))?;
+    let (ws_stream, _resp) = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        connect_async_tls_with_config(req, None, false, connector),
+    )
+    .await
+    .map_err(|_| "websocket connect timed out after 20s".to_string())?
+    .map_err(|e| format!("websocket connect failed: {e}"))?;
     Ok(ws_stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installs_default_rustls_provider_without_panic() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live Railway WSS endpoint"]
+    async fn live_wss_railway_handshake_returns_401_without_panic() {
+        let err = connect_gateway_ws(
+            "wss://backend-relay-production.up.railway.app",
+            "invalid-test-token",
+            false,
+            None,
+        )
+        .await
+        .expect_err("invalid token should fail with HTTP 401");
+        assert!(
+            err.contains("401"),
+            "expected HTTP 401 from Railway /gateway/connect, got: {err}"
+        );
+    }
 }

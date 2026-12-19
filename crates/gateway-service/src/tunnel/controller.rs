@@ -116,7 +116,7 @@ impl GatewayControllerHandle {
     }
 
     pub fn notify_network_change(&self) {
-        self.wake.notify_waiters();
+        self.wake.notify_one();
     }
 
     pub async fn send_command(&self, cmd: GatewayCommand) -> Result<GatewayStatusSnapshot, String> {
@@ -146,7 +146,7 @@ impl GatewayControllerHandle {
                     return Err("explicit user consent required before starting gateway".into());
                 }
                 *self.run_requested.write().await = true;
-                self.wake.notify_waiters();
+                self.wake.notify_one();
             }
             GatewayCommand::Stop => {
                 *self.run_requested.write().await = false;
@@ -186,7 +186,7 @@ impl GatewayControllerHandle {
                     }))
                     .send()
                     .await
-                    .map_err(|e| format!("pair request failed: {e}"))?;
+                    .map_err(|e| format!("pair request failed: {}", format_error_chain(&e)))?;
                 let body: PairResponse = resp
                     .json()
                     .await
@@ -219,7 +219,7 @@ impl GatewayControllerHandle {
                 }
                 *self.run_requested.write().await = true;
                 self.cancel_active_session().await;
-                self.wake.notify_waiters();
+                self.wake.notify_one();
             }
         }
         Ok(self.snapshot().await)
@@ -357,14 +357,23 @@ async fn controller_loop(handle: GatewayControllerHandle, shutdown: Cancellation
                     tok_resp.allow_hosts.clone()
                 };
 
-                match connect_gateway_ws(
-                    &tok_resp.gateway_url,
-                    &tok_resp.token,
-                    cfg.allow_loopback_http,
-                    cfg.tls_ca_cert_path.as_deref(),
-                )
-                .await
-                {
+                let sess_cancel = shutdown.child_token();
+                *handle.session_cancel.write().await = Some(sess_cancel.clone());
+
+                let connect_res = tokio::select! {
+                    _ = sess_cancel.cancelled() => {
+                        *handle.session_cancel.write().await = None;
+                        continue;
+                    }
+                    r = connect_gateway_ws(
+                        &tok_resp.gateway_url,
+                        &tok_resp.token,
+                        cfg.allow_loopback_http,
+                        cfg.tls_ca_cert_path.as_deref(),
+                    ) => r,
+                };
+
+                match connect_res {
                     Ok(ws) => {
                         backoff_secs = 1;
                         {
@@ -376,8 +385,6 @@ async fn controller_loop(handle: GatewayControllerHandle, shutdown: Cancellation
                             st.vpn_allowed = tok_resp.vpn_allowed;
                         }
 
-                        let sess_cancel = shutdown.child_token();
-                        *handle.session_cancel.write().await = Some(sess_cancel.clone());
                         let (sig_tx, mut sig_rx) = mpsc::unbounded_channel();
 
                         let sig_handle = handle.clone();
@@ -419,6 +426,7 @@ async fn controller_loop(handle: GatewayControllerHandle, shutdown: Cancellation
                         }
                     }
                     Err(err) => {
+                        *handle.session_cancel.write().await = None;
                         handle.state.write().await.last_error = Some(err);
                     }
                 }
@@ -458,6 +466,19 @@ enum TokenFetchError {
     Transient(String),
 }
 
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if parts.last().map(String::as_str) != Some(s.as_str()) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
 async fn fetch_gateway_token(
     cfg: &GatewayConfig,
     creds: &SealedCredentials,
@@ -473,7 +494,9 @@ async fn fetch_gateway_token(
         }))
         .send()
         .await
-        .map_err(|e| TokenFetchError::Transient(format!("token request failed: {e}")))?;
+        .map_err(|e| {
+            TokenFetchError::Transient(format!("token request failed: {}", format_error_chain(&e)))
+        })?;
 
     let status = resp.status();
     let body: TokenResponse = resp

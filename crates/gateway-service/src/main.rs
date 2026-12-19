@@ -117,6 +117,7 @@ fn run_gateway_runtime(service_mode: bool, shutdown: CancellationToken) {
 }
 
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     init_logging();
     let cli = Cli::parse();
 
