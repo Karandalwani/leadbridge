@@ -210,6 +210,18 @@ export class ImCoordinator {
   private readonly initialPollDoneByAccount = new Set<string>();
   private readonly lastManualPollByAccount = new Map<string, number>();
   private readonly cloudArmorBlockByAccount = new Map<string, number>();
+  private readonly lastPollDiagByUser = new Map<
+    string,
+    {
+      ts: string;
+      background: boolean;
+      tasks: Array<{ pref: string; inbox?: string; start?: number; end?: number; locPref?: string; status?: number; count?: number }>;
+      ok: boolean;
+      fetchedCount: number;
+      newCount: number;
+      message: string;
+    }
+  >();
   private directCloudArmorBlockedUntilMs = 0;
   private readonly xmppByUser = new Map<string, IndiaMartXmppClient>();
   private pollTick = 0;
@@ -1138,6 +1150,111 @@ export class ImCoordinator {
     return this.getConnectedSessionForUser(userId) !== null;
   }
 
+  getDebugSnapshotForUser(userId: string) {
+    const acct = this.db.getActiveAccount(userId);
+    const rateLimitKey = acct ? acct.glid || acct.id : '';
+    const rl = rateLimitKey ? this.rateLimitByAccount.get(rateLimitKey) : undefined;
+    const adaptive = rateLimitKey ? this.adaptivePollByAccount.get(rateLimitKey) : undefined;
+    return {
+      hasConnectedGateway: this.hasConnectedGateway(userId),
+      xmppOnline: Boolean(this.xmppByUser.get(userId)?.isOnline()),
+      pollingNow: this.pollingUsers.has(userId),
+      accountStatus: acct?.status ?? null,
+      glid: acct?.glid ?? null,
+      balance: acct?.balance ?? null,
+      exportBalance: acct?.export_balance ?? null,
+      emptyCatalogStreak: acct ? (this.emptyCatalogStreakByAccount.get(acct.id) ?? 0) : 0,
+      pendingRecentPage: acct ? (this.pendingCatchupPageByAccountFeed.get(`${acct.id}:recent`) ?? null) : null,
+      pendingForeignPage: acct ? (this.pendingCatchupPageByAccountFeed.get(`${acct.id}:foreign`) ?? null) : null,
+      rateLimitActive: Boolean(rl && rl.untilMs > Date.now()),
+      rateLimitRetrySec: rl && rl.untilMs > Date.now() ? Math.ceil((rl.untilMs - Date.now()) / 1000) : 0,
+      adaptiveExtraDelayMs: adaptive?.extraDelayMs ?? 0,
+      directCloudArmorBlocked: this.directCloudArmorBlockedUntilMs > Date.now(),
+      lastPoll: this.lastPollDiagByUser.get(userId) ?? null,
+    };
+  }
+
+  async probeIndiaMartFeedsForUser(userId: string) {
+    const acct = this.db.getActiveAccount(userId);
+    if (!acct) return { error: 'No active IndiaMART account' };
+    const cookies = this.db.decryptCookies(acct.cookies_enc);
+    const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    const glid = acct.glid;
+    const specs: Array<{ name: string; pref: IndiaMartFeedPref; fetchOpts: LiveFetchOptions }> = [
+      { name: 'foreign_recent_p1', pref: 'foreign', fetchOpts: { start: 1, end: 20, inbox: '', locPref: '3' } },
+      { name: 'foreign_relevant_p1', pref: 'foreign', fetchOpts: { start: 1, end: 20, inbox: 'P', locPref: '3' } },
+      { name: 'foreign_catalog_p1', pref: 'catalog', fetchOpts: { start: 1, end: 20, inbox: '', locPref: '3' } },
+    ];
+    const results: Array<Record<string, unknown>> = [];
+    for (const sp of specs) {
+      const t0 = Date.now();
+      try {
+        const payload = buildBLDisplayDataPayload(glid, sp.pref, sp.fetchOpts);
+        const r = await this.fetchIndiaMartForUser(
+          userId,
+          'https://seller.indiamart.com/blreact/getBLDisplayData',
+          {
+            method: 'POST',
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              'Content-Type': 'application/json',
+              Accept: '*/*',
+              'Accept-Language': 'en-US,en;q=0.9',
+              Origin: 'https://seller.indiamart.com',
+              Referer: `https://seller.indiamart.com/bltxn/?pref=${sp.pref === 'catalog' ? 'catalogviews' : sp.pref}`,
+              'sec-fetch-dest': 'empty',
+              'sec-fetch-mode': 'cors',
+              'sec-fetch-site': 'same-origin',
+              Cookie: cookieHeader,
+            },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(12_000),
+          }
+        );
+        const txt = await r.text();
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          parsed = JSON.parse(txt) as Record<string, unknown>;
+        } catch {
+          parsed = null;
+        }
+        const list = Array.isArray(parsed?.DisplayList)
+          ? (parsed.DisplayList as Array<Record<string, unknown>>)
+          : [];
+        const countries: Record<string, number> = {};
+        for (const item of list) {
+          const c = String(item.GLUSR_COUNTRY ?? item.FK_GL_COUNTRY_ISO ?? 'unknown').trim() || 'unknown';
+          countries[c] = (countries[c] ?? 0) + 1;
+        }
+        results.push({
+          name: sp.name,
+          status: r.status,
+          viaGateway: r.viaGateway,
+          ms: Date.now() - t0,
+          code: parsed?.CODE ?? null,
+          message: parsed?.MESSAGE ?? null,
+          blPageLocation: parsed?.bl_page_location ?? null,
+          count: list.length,
+          countries,
+          sample: list.slice(0, 5).map((item) => ({
+            id: String(item.ETO_OFR_ID ?? ''),
+            title: String(item.ETO_OFR_TITLE ?? '').slice(0, 60),
+            country: String(item.GLUSR_COUNTRY ?? ''),
+            mob: item.ETO_OFR_BUYER_IS_MOB_VERF ?? null,
+            byLeadType: item.BY_LEAD_TYPE ?? null,
+            date: String(item.BLDATETIME ?? item.ETO_OFR_DATE ?? ''),
+          })),
+          bodyPreview: parsed ? undefined : txt.slice(0, 200).replace(/\s+/g, ' '),
+        });
+      } catch (err) {
+        results.push({ name: sp.name, ms: Date.now() - t0, error: String(err) });
+      }
+      await new Promise((res) => setTimeout(res, 1200));
+    }
+    return { glid, results };
+  }
+
   private getConnectedSessionForUser(userId: string): ActiveGatewaySession | null {
     const acct = this.db.getActiveAccount(userId);
     let fallback: ActiveGatewaySession | null = null;
@@ -1833,6 +1950,15 @@ export class ImCoordinator {
           ).map((pref) => ({ pref }));
 
       const dedup = new Map<string, IndiaMartLead>();
+      const diagTasks: Array<{
+        pref: string;
+        inbox?: string;
+        start?: number;
+        end?: number;
+        locPref?: string;
+        status?: number;
+        count?: number;
+      }> = [];
       const pacingMs = this.usesRealIndiaMartHttp ? 2_500 : 0;
 
       for (let i = 0; i < tasks.length; i++) {
@@ -1850,12 +1976,22 @@ export class ImCoordinator {
                 )
               : await this.liveHtmlFetcher(pref, cookieHeader, fetchOpts);
         } catch (err) {
+          const msg = `Transient IndiaMART network error: ${err instanceof Error ? err.message : String(err)}`;
+          this.lastPollDiagByUser.set(userId, {
+            ts: new Date().toISOString(),
+            background: Boolean(opts?.background),
+            tasks: [...diagTasks, { pref, inbox: fetchOpts?.inbox, start: fetchOpts?.start, end: fetchOpts?.end, locPref: fetchOpts?.locPref }],
+            ok: false,
+            fetchedCount: dedup.size,
+            newCount: 0,
+            message: msg,
+          });
           return {
             ok: false,
             fetchedCount: dedup.size,
             newCount: 0,
             balance: null,
-            message: `Transient IndiaMART network error: ${err instanceof Error ? err.message : String(err)}`,
+            message: msg,
           };
         }
         if (resp.setCookies?.length) {
@@ -1932,6 +2068,15 @@ export class ImCoordinator {
             );
           }
           const msg = `IndiaMART 429 rate-limit (${waitSec}s cooldown) — pausing HTTP fetches so Cloud Armor clears automatically; XMPP real-time stream stays active.`;
+          this.lastPollDiagByUser.set(userId, {
+            ts: new Date().toISOString(),
+            background: Boolean(opts?.background),
+            tasks: [...diagTasks, { pref, inbox: fetchOpts?.inbox, start: fetchOpts?.start, end: fetchOpts?.end, locPref: fetchOpts?.locPref, status: 429 }],
+            ok: false,
+            fetchedCount: dedup.size,
+            newCount: 0,
+            message: msg,
+          });
           if (shouldEmitTelemetry) {
             this.sockets.emitToUser(userId, 'autopick-telemetry', {
               running: Boolean(this.xmppByUser.get(userId)?.isOnline()),
@@ -1971,16 +2116,35 @@ export class ImCoordinator {
               message: msg,
             };
           }
+          const msg = `seller.indiamart.com returned HTTP ${resp.status}`;
+          this.lastPollDiagByUser.set(userId, {
+            ts: new Date().toISOString(),
+            background: Boolean(opts?.background),
+            tasks: [...diagTasks, { pref, inbox: fetchOpts?.inbox, start: fetchOpts?.start, end: fetchOpts?.end, locPref: fetchOpts?.locPref, status: resp.status }],
+            ok: false,
+            fetchedCount: dedup.size,
+            newCount: 0,
+            message: msg,
+          });
           return {
             ok: false,
             fetchedCount: dedup.size,
             newCount: 0,
             balance: null,
-            message: `seller.indiamart.com returned HTTP ${resp.status}`,
+            message: msg,
           };
         }
 
         const extractedList = extractIndiaMartLeadsFromHtml(resp.html);
+        diagTasks.push({
+          pref,
+          inbox: fetchOpts?.inbox,
+          start: fetchOpts?.start,
+          end: fetchOpts?.end,
+          locPref: fetchOpts?.locPref,
+          status: resp.status,
+          count: extractedList.length,
+        });
         if (pref === 'foreign' && (fetchOpts?.start ?? 1) === 1) {
           this.lastForeignPollAtByAccount.set(acctRow.id, Date.now());
         }
@@ -2103,17 +2267,27 @@ export class ImCoordinator {
         }
       }
 
+      const finalMsg =
+        extracted.length > 0
+          ? freshCount > 0
+            ? `Fetched ${freshCount} new lead(s) (${extracted.length} total) & synced balance`
+            : `No brand-new offers yet (${extracted.length} current leads already in monitor)`
+          : 'Authenticated with seller.indiamart.com, but no ETO_OFR_* offers were found.';
+      this.lastPollDiagByUser.set(userId, {
+        ts: new Date().toISOString(),
+        background: Boolean(opts?.background),
+        tasks: diagTasks,
+        ok: true,
+        fetchedCount: extracted.length,
+        newCount: freshCount,
+        message: finalMsg,
+      });
       return {
         ok: true,
         fetchedCount: extracted.length,
         newCount: freshCount,
         balance,
-        message:
-          extracted.length > 0
-            ? freshCount > 0
-              ? `Fetched ${freshCount} new lead(s) (${extracted.length} total) & synced balance`
-              : `No brand-new offers yet (${extracted.length} current leads already in monitor)`
-            : 'Authenticated with seller.indiamart.com, but no ETO_OFR_* offers were found.',
+        message: finalMsg,
       };
     } finally {
       this.pollingUsers.delete(userId);

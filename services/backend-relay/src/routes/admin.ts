@@ -363,6 +363,67 @@ export function createAdminRouter(
     });
   });
 
+  router.get('/admin/debug-user/:uid', requireAdmin, async (req, res) => {
+    const uid = String(req.params.uid ?? '').trim();
+    const user = db.getUserByUidOrId(uid);
+    if (!user) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    const rows = db.db
+      .prepare(
+        `SELECT ofr_id, status, rejection_reason, title, country, raw_json, created_at
+           FROM leads
+          WHERE user_id = ?
+          ORDER BY cursor_a DESC
+          LIMIT 30`
+      )
+      .all(user.id) as Array<{
+      ofr_id: string;
+      status: string;
+      rejection_reason: string | null;
+      title: string;
+      country: string;
+      raw_json: string;
+      created_at: string;
+    }>;
+    const byCountry = db.db
+      .prepare('SELECT country, status, COUNT(*) as cnt FROM leads WHERE user_id = ? GROUP BY country, status ORDER BY cnt DESC LIMIT 40')
+      .all(user.id);
+    const recentLeads = rows.map((r) => {
+      let source: string | null = null;
+      let pref: string | null = null;
+      let bldatetime: string | null = null;
+      try {
+        const parsed = JSON.parse(r.raw_json) as Record<string, unknown>;
+        source = String(parsed._leadbridge_source ?? parsed.source ?? '') || null;
+        pref = String(parsed.PREF ?? '') || null;
+        bldatetime = String(parsed.BLDATETIME ?? parsed.ETO_OFR_DATE ?? '') || null;
+      } catch {
+        // ignore
+      }
+      return {
+        ofr_id: r.ofr_id,
+        status: r.status,
+        country: r.country,
+        title: r.title.slice(0, 60),
+        rejection_reason: r.rejection_reason,
+        source,
+        pref,
+        bldatetime,
+        created_at: r.created_at,
+      };
+    });
+    const probe = req.query.probe === '1' ? await coordinator.probeIndiaMartFeedsForUser(user.id) : null;
+    res.json({
+      uid: user.firebase_uid ?? user.id,
+      diag: coordinator.getDebugSnapshotForUser(user.id),
+      byCountry,
+      recentLeads,
+      probe,
+    });
+  });
+
   router.get('/admin/plans', requireAdmin, (_req, res) => {
     res.json({ plans: db.listPlans() });
   });
