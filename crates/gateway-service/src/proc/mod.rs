@@ -120,10 +120,14 @@ pub async fn handle_proc_stream<S>(
     }));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<FromDevice>();
+    let proc_cancel = shutdown.child_token();
 
+    let writer_cancel = proc_cancel.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if write_frame(&mut writer, &msg).await.is_err() {
+            if let Err(err) = write_frame(&mut writer, &msg).await {
+                tracing::warn!(error = %err, "Proc stream writer failed; resetting proc stream");
+                writer_cancel.cancel();
                 break;
             }
         }
@@ -132,11 +136,12 @@ pub async fn handle_proc_stream<S>(
     let tick_tx = tx.clone();
     let tick_ctx = ctx.clone();
     let tick_state = state.clone();
-    let tick_shutdown = shutdown.clone();
+    let tick_shutdown = proc_cancel.clone();
     let tick_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(
             tick_ctx.ping_interval_ms,
         ));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tick_count: u64 = 0;
         loop {
             tokio::select! {
@@ -151,8 +156,8 @@ pub async fn handle_proc_stream<S>(
                     }).is_err() {
                         break;
                     }
-                    // Periodically keep the bridge/HTTP2 connection to seller.indiamart.com warm
-                    if !tick_ctx.safe_dry_run_env && tick_count % 8 == 1 {
+                    // Periodically keep the bridge/HTTP2 connection to seller.indiamart.com warm without adding Cloud Armor traffic
+                    if !tick_ctx.safe_dry_run_env && tick_count % 40 == 1 {
                         if let Some(warm_url) = tick_ctx.warmup_url.clone() {
                             let (live_enabled, cookies) = {
                                 let st = tick_state.read().await;
@@ -173,11 +178,15 @@ pub async fn handle_proc_stream<S>(
 
     loop {
         let frame_res: Result<ToDevice, _> = tokio::select! {
-            _ = shutdown.cancelled() => break,
+            _ = proc_cancel.cancelled() => break,
             res = read_frame(&mut reader) => res,
         };
-        let Ok(msg) = frame_res else {
-            break;
+        let msg = match frame_res {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::debug!(error = %err, "Proc stream reader ended");
+                break;
+            }
         };
         ctx.inc_frames();
 

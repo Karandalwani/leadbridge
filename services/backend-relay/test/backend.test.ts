@@ -1632,3 +1632,266 @@ test('LocalDatabase normalizes phone_filter and recent_feed_mode backward-compat
   assert.equal(legacyDisabled.phone_filter, 'any');
   assert.equal(legacyDisabled.mobile_required, false);
 });
+
+test('YamuxStream emits WindowUpdate across bursts exceeding 256 KiB', async () => {
+  const { Duplex } = await import('node:stream');
+  const { INITIAL_STREAM_WINDOW, YamuxSession, YamuxType } = await import('../src/yamux/session.js');
+
+  const updates: number[] = [];
+  let peerStream: InstanceType<typeof Duplex>;
+  const hostStream = new Duplex({
+    read() {},
+    write(chunk: Buffer, _enc, cb) {
+      if (chunk.length >= 12 && chunk.readUInt8(1) === YamuxType.WindowUpdate) {
+        const sid = chunk.readUInt32BE(4);
+        const delta = chunk.readUInt32BE(8);
+        if (sid === 2 && delta > 0) updates.push(delta);
+      }
+      peerStream.push(chunk);
+      cb();
+    },
+  });
+  peerStream = new Duplex({
+    read() {},
+    write(chunk: Buffer, _enc, cb) {
+      hostStream.push(chunk);
+      cb();
+    },
+  });
+
+  const session = new YamuxSession(hostStream, { isServer: true });
+  const s = session.openStream();
+  let totalRead = 0;
+  s.on('data', (chunk: Buffer) => {
+    totalRead += chunk.length;
+  });
+
+  const payload = Buffer.alloc(1024, 65);
+  const frameCount = Math.ceil((INITIAL_STREAM_WINDOW * 1.5) / payload.length);
+  const parts: Buffer[] = [];
+  for (let i = 0; i < frameCount; i++) {
+    const hdr = Buffer.allocUnsafe(12);
+    hdr.writeUInt8(0, 0);
+    hdr.writeUInt8(YamuxType.Data, 1);
+    hdr.writeUInt16BE(0, 2);
+    hdr.writeUInt32BE(2, 4);
+    hdr.writeUInt32BE(payload.length, 8);
+    parts.push(hdr, payload);
+  }
+  hostStream.push(Buffer.concat(parts));
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(totalRead, frameCount * payload.length);
+  const totalUpdated = updates.reduce((a, b) => a + b, 0);
+  assert.ok(totalUpdated >= INITIAL_STREAM_WINDOW);
+  session.goAway();
+});
+
+test('ImCoordinator skips repeated empty catalog ticks and preserves source metadata', async () => {
+  const { LocalDatabase } = await import('../src/db.js');
+  const { ImCoordinator, enrichLeadBuyMetadata } = await import('../src/relay/im-coordinator.js');
+  const db = new LocalDatabase(':memory:', ':memory:');
+  db.upsertIndiaMartAccount({
+    userId: 'usr-student-1',
+    glid: '276798683',
+    accountName: 'IndiaMART Seller (276798683)',
+    ownerName: 'Test Owner',
+    cookies: [
+      { name: 'im_iss', value: 't=1', domain: '.indiamart.com', path: '/', http_only: false, secure: true },
+      { name: 'userDet', value: 'glid=276798683|loc_pref=3', domain: '.indiamart.com', path: '/', http_only: false, secure: true },
+    ],
+  });
+
+  const fetchedPrefs: string[] = [];
+  const noopSockets = {
+    emitToUser: () => {},
+    disconnectUserSockets: () => {},
+  } as never;
+
+  const coord = new ImCoordinator(db, noopSockets, {
+    autoPollIntervalMs: 0,
+    enableXmpp: false,
+    liveHtmlFetcher: async (pref) => {
+      fetchedPrefs.push(pref);
+      return { status: 200, html: '<script id="__BL_DISPLAY_DATA__" type="application/json">{"DisplayList":[]}</script>' };
+    },
+  });
+
+  const priv = coord as unknown as {
+    usesRealIndiaMartHttp: boolean;
+    accountPollTickById: Map<string, number>;
+    emptyCatalogStreakByAccount: Map<string, number>;
+    lastCatalogPollTickByAccount: Map<string, number>;
+  };
+  priv.usesRealIndiaMartHttp = true;
+
+  const acct = db.getActiveAccount('usr-student-1')!;
+  priv.emptyCatalogStreakByAccount.set(acct.id, 2);
+  priv.lastCatalogPollTickByAccount.set(acct.id, 3);
+  priv.accountPollTickById.set(acct.id, 3);
+  (coord as unknown as { initialPollDoneByAccount: Set<string> }).initialPollDoneByAccount.add(acct.id);
+
+  // At tick 3 in [foreign, recent, foreign, catalog, foreign, recent], catalog should be skipped
+  await coord.pollLiveIndiaMartForUser('usr-student-1', { background: true });
+  assert.ok(fetchedPrefs[0] === 'foreign' || fetchedPrefs[0] === 'recent');
+  assert.ok(!fetchedPrefs.includes('catalog'));
+
+  const xmppTagged = enrichLeadBuyMetadata(
+    {
+      ETO_OFR_ID: '991122',
+      ETO_OFR_TITLE: 'Tretinoin Cream',
+      ETO_OFR_DESC: '',
+      ETO_OFR_GLCAT_MCAT_NAME: '',
+      FK_GLCAT_MCAT_ID: '',
+      ETO_OFR_ADDITIONAL_DETAILS: null,
+      ETO_OFR_BUYER_IS_MOB_VERF: 1,
+      ETO_OFR_EMAIL_VERIFIED: 0,
+      BY_LEAD_TYPE: '1',
+      is_whatsapp_active: 0,
+      GLUSR_COUNTRY: 'USA',
+      BLDATETIME: '0 sec',
+    },
+    { source: 'xmpp' }
+  ) as unknown as Record<string, unknown>;
+  assert.equal(xmppTagged.SOURCE, 'xmpp');
+  coord.shutdown();
+});
+
+test('ImCoordinator applies 90s/180s WAF fallback and retains adaptive delay across <10 clean polls', async () => {
+  const { LocalDatabase } = await import('../src/db.js');
+  const { ImCoordinator } = await import('../src/relay/im-coordinator.js');
+  const db = new LocalDatabase(':memory:', ':memory:');
+  db.upsertIndiaMartAccount({
+    userId: 'usr-student-1',
+    glid: '276798683',
+    accountName: 'IndiaMART Seller (276798683)',
+    ownerName: 'Test Owner',
+    cookies: [{ name: 'im_iss', value: 't=1', domain: '.indiamart.com', path: '/', http_only: false, secure: true }],
+  });
+
+  let return429 = true;
+  const noopSockets = { emitToUser: () => {}, disconnectUserSockets: () => {} } as never;
+  const coord = new ImCoordinator(db, noopSockets, {
+    autoPollIntervalMs: 0,
+    enableXmpp: false,
+    liveHtmlFetcher: async () =>
+      return429
+        ? { status: 429, html: 'Too Many Requests' }
+        : { status: 200, html: '<script id="__BL_DISPLAY_DATA__" type="application/json">{"DisplayList":[]}</script>' },
+  });
+
+  const priv = coord as unknown as {
+    usesRealIndiaMartHttp: boolean;
+    rateLimitByAccount: Map<string, { untilMs: number; retryAfterSeconds: number }>;
+    adaptivePollByAccount: Map<string, { extraDelayMs: number; nextAllowedAtMs: number; consecutive429: number; successStreak: number }>;
+  };
+  priv.usesRealIndiaMartHttp = true;
+
+  const first429 = await coord.pollLiveIndiaMartForUser('usr-student-1', { background: true });
+  assert.equal(first429.rateLimitedSeconds, 90);
+  assert.equal(priv.adaptivePollByAccount.get('276798683')?.extraDelayMs, 4_500);
+
+  // Simulate cooldown elapsed and verify adaptive extraDelayMs holds across 5 clean responses before 10-poll decay
+  priv.rateLimitByAccount.delete('276798683');
+  priv.adaptivePollByAccount.set('276798683', {
+    extraDelayMs: 4_500,
+    nextAllowedAtMs: 0,
+    consecutive429: 0,
+    successStreak: 0,
+  });
+  return429 = false;
+  for (let i = 0; i < 5; i++) {
+    const entry = priv.adaptivePollByAccount.get('276798683');
+    if (entry) entry.nextAllowedAtMs = 0;
+    await coord.pollLiveIndiaMartForUser('usr-student-1', { background: true });
+  }
+  const mid = priv.adaptivePollByAccount.get('276798683');
+  assert.equal(mid?.extraDelayMs, 4_500);
+  assert.equal(mid?.successStreak, 5);
+
+  // Reaching 10 clean responses decays extraDelayMs once by 500ms
+  for (let i = 0; i < 5; i++) {
+    const entry = priv.adaptivePollByAccount.get('276798683');
+    if (entry) entry.nextAllowedAtMs = 0;
+    await coord.pollLiveIndiaMartForUser('usr-student-1', { background: true });
+  }
+  const after10 = priv.adaptivePollByAccount.get('276798683');
+  assert.equal(after10?.extraDelayMs, 4_000);
+  assert.equal(after10?.successStreak, 0);
+  coord.shutdown();
+});
+
+test('ImCoordinator queues bounded page-2 catch-up after a full unseen page and resets once caught up', async () => {
+  const { LocalDatabase } = await import('../src/db.js');
+  const { ImCoordinator } = await import('../src/relay/im-coordinator.js');
+  const db = new LocalDatabase(':memory:', ':memory:');
+  db.upsertIndiaMartAccount({
+    userId: 'usr-student-1',
+    glid: '276798683',
+    accountName: 'IndiaMART Seller (276798683)',
+    ownerName: 'Test Owner',
+    cookies: [{ name: 'im_iss', value: 't=1', domain: '.indiamart.com', path: '/', http_only: false, secure: true }],
+  });
+
+  const makeOffer = (id: number) => ({
+    ETO_OFR_ID: String(id),
+    ETO_OFR_TITLE: `Offer ${id}`,
+    ETO_OFR_GLCAT_MCAT_NAME: 'Pharma',
+    FK_GLCAT_MCAT_ID: '100',
+    GLUSR_COUNTRY: 'India',
+    BY_LEAD_TYPE: '1',
+    ETO_OFR_BUYER_IS_MOB_VERF: 1,
+    BLDATETIME: '0 sec',
+  });
+
+  const seenRequests: Array<{ pref: string; start?: number; end?: number }> = [];
+  const noopSockets = { emitToUser: () => {}, disconnectUserSockets: () => {} } as never;
+  const coord = new ImCoordinator(db, noopSockets, {
+    autoPollIntervalMs: 0,
+    enableXmpp: false,
+    liveHtmlFetcher: async (pref, _cookie, opts) => {
+      seenRequests.push({ pref, start: opts?.start, end: opts?.end });
+      const start = opts?.start ?? 1;
+      const items =
+        start === 1
+          ? Array.from({ length: 20 }, (_, i) => makeOffer(1000 + i))
+          : Array.from({ length: 11 }, (_, i) => makeOffer(2000 + i));
+      return {
+        status: 200,
+        html: `<script id="__BL_DISPLAY_DATA__" type="application/json">${JSON.stringify({ DisplayList: items })}</script>`,
+      };
+    },
+  });
+
+  const priv = coord as unknown as {
+    usesRealIndiaMartHttp: boolean;
+    pendingCatchupPageByAccountFeed: Map<string, number>;
+  };
+  priv.usesRealIndiaMartHttp = true;
+
+  // Tick 1: initial background poll fetches recent 1..20 (all 20 unseen) -> queues page 2
+  const r1 = await coord.pollLiveIndiaMartForUser('usr-student-1', { background: true });
+  assert.equal(r1.newCount, 20);
+  assert.equal(seenRequests[0]?.pref, 'recent');
+  assert.equal(seenRequests[0]?.start, 1);
+  assert.equal(seenRequests[0]?.end, 20);
+
+  // Tick 2: background poll automatically drains page 2 (21..40), grabs 11 missed leads, resets queue
+  const r2 = await coord.pollLiveIndiaMartForUser('usr-student-1', { background: true });
+  assert.equal(r2.newCount, 11);
+  assert.equal(seenRequests[1]?.pref, 'recent');
+  assert.equal(seenRequests[1]?.start, 21);
+  assert.equal(seenRequests[1]?.end, 40);
+  assert.equal(priv.pendingCatchupPageByAccountFeed.size, 0);
+
+  // Tick 3: back to normal page 1 (start: 1, end: 20)
+  await coord.pollLiveIndiaMartForUser('usr-student-1', { background: true });
+  assert.equal(seenRequests[2]?.start, 1);
+  assert.equal(seenRequests[2]?.end, 20);
+
+  const countRow = db.db
+    .prepare('SELECT COUNT(*) AS cnt FROM leads WHERE user_id = ?')
+    .get('usr-student-1') as { cnt: number };
+  assert.equal(countRow.cnt, 31);
+  coord.shutdown();
+});

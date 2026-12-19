@@ -9,7 +9,7 @@ import {
 import type { TelemetrySnapshot } from '../hooks/useSocket';
 import type { LeadItem } from '../lib/db';
 
-type FeedTab = 'all' | 'picked' | 'rejected' | 'manual' | 'interested' | 'logs';
+type FeedTab = 'all' | 'picked' | 'rejected' | 'failed' | 'manual' | 'interested' | 'logs';
 
 interface LeadMonitorPanelProps {
   leads: LeadItem[];
@@ -42,6 +42,7 @@ export function LeadMonitorPanel({
       all: dayFiltered.length,
       picked: dayFiltered.filter((l) => l.status === 'bought' || l.status === 'dry_run').length,
       rejected: dayFiltered.filter((l) => l.status === 'rejected').length,
+      failed: dayFiltered.filter((l) => l.status === 'failed').length,
       manual: dayFiltered.filter((l) => l.status === 'manual').length,
       interested: dayFiltered.filter((l) => l.status === 'interested').length,
     };
@@ -53,6 +54,8 @@ export function LeadMonitorPanel({
         return dayFiltered.filter((l) => l.status === 'bought' || l.status === 'dry_run');
       case 'rejected':
         return dayFiltered.filter((l) => l.status === 'rejected');
+      case 'failed':
+        return dayFiltered.filter((l) => l.status === 'failed');
       case 'manual':
         return dayFiltered.filter((l) => l.status === 'manual');
       case 'interested':
@@ -140,6 +143,7 @@ export function LeadMonitorPanel({
           <span className="pill info">Total: {counts.all}</span>
           <span className="pill ok">Picked: {counts.picked}</span>
           <span className="pill error">No match: {counts.rejected}</span>
+          {counts.failed > 0 && <span className="pill warn">Failed: {counts.failed}</span>}
         </div>
 
         <div className="lb-feed-tabs">
@@ -148,6 +152,7 @@ export function LeadMonitorPanel({
               ['all', 'All', counts.all],
               ['picked', 'Picked', counts.picked],
               ['rejected', 'No match', counts.rejected],
+              ['failed', 'Failed', counts.failed],
               ['interested', 'Interested', counts.interested],
               ['manual', 'Manual', counts.manual],
               ['logs', 'Logs', activityLogs.length],

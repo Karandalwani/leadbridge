@@ -1,0 +1,14 @@
+.git
+.data
+.env
+.env.*
+target
+node_modules
+**/node_modules
+**/dist
+apps/desktop
+crates
+scripts
+*.log
+*.vault
+credentials.bin

@@ -188,7 +188,7 @@ export function useLeadSync(enabled: boolean, accountScope: string | null) {
   const pollLiveCursors = useCallback(async () => {
     if (!enabled) return;
     const scope = accountScope ?? 'default';
-    for (let page = 0; page < 10; page++) {
+    for (let page = 0; page < 200; page++) {
       const { cursorA, cursorB } = await getStoredCursors(appDb, scope);
       const res = await apiRequest<{
         leads: LeadItem[];

@@ -149,7 +149,7 @@ function parseMessageBodyChunk(
 export function buildXmppPostBindStanzas(): string[] {
   return [
     '<iq id="_session_auth_2" type="set" xmlns="jabber:client"><session xmlns="urn:xmpp:session"/></iq>',
-    '<presence xmlns="jabber:client"><status>Online</status><priority>1</priority></presence>',
+    '<presence xmlns="jabber:client"><status>Online</status><priority>5</priority></presence>',
     '<iq id="_carbons_enable" type="set" xmlns="jabber:client"><enable xmlns="urn:xmpp:carbons:2"/></iq>',
     '<iq id="_roster_get" type="get" xmlns="jabber:client"><query xmlns="jabber:iq:roster"/></iq>',
   ];
@@ -281,6 +281,7 @@ export class IndiaMartXmppClient {
     let awaitingPong = false;
 
     const ws = new WebSocket(this.wsUrl, 'xmpp', {
+      perMessageDeflate: false,
       headers: {
         Origin: 'https://seller.indiamart.com',
         'User-Agent':
@@ -295,6 +296,9 @@ export class IndiaMartXmppClient {
 
     ws.on('open', () => {
       if (this.stopped) return;
+      (ws as unknown as { _socket?: { setNoDelay?: (v: boolean) => void } })._socket?.setNoDelay?.(
+        true
+      );
       awaitingPong = false;
       ws.send(
         '<open to="chat.indiamart.com" version="1.0" xmlns="urn:ietf:params:xml:ns:xmpp-framing"/>'

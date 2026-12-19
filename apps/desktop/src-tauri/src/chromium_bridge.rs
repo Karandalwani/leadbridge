@@ -208,7 +208,7 @@ async fn call_cdp_method(
     })
     .map_err(|e| format!("with_webview: {e}"))?;
 
-    tokio::time::timeout(Duration::from_millis(3200), rx)
+    tokio::time::timeout(Duration::from_millis(2400), rx)
         .await
         .map_err(|_| format!("WebView2 CDP {method_name} timed out"))?
         .map_err(|_| format!("WebView2 CDP {method_name} callback channel closed"))?
@@ -362,6 +362,9 @@ fn ensure_bridge_window_locked(
             .skip_taskbar(true)
             .focused(false)
             .incognito(false)
+            .additional_browser_args(
+                "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
+            )
             .on_page_load(move |_wv, payload| {
                 if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
                     && payload.url().as_str().starts_with("https://seller.indiamart.com")
@@ -653,12 +656,33 @@ pub fn start_bridge(app: AppHandle) {
                 }
             }
 
-            // Pre-warm hidden WebView2 document on seller.indiamart.com/manifest.json so
-            // Chromium TLS/H2 socket is already open before the first 0 sec lead arrives.
+            // Pre-warm hidden WebView2 document on seller.indiamart.com/manifest.json and
+            // keep Chromium's HTTP/2 TLS socket warm via lightweight static /favicon.ico HEAD checks.
             let warm_app = app_for_srv.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(800)).await;
-                let _ = ensure_ready_window(&warm_app, &[], false).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let _ = ensure_ready_window(&warm_app, &[], true).await;
+                let mut keepalive_interval = tokio::time::interval(Duration::from_secs(45));
+                keepalive_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                keepalive_interval.tick().await;
+                loop {
+                    keepalive_interval.tick().await;
+                    if let Some(win) = warm_app.get_webview_window(BRIDGE_WINDOW_LABEL) {
+                        let on_origin = win
+                            .url()
+                            .map(|u| u.as_str().starts_with("https://seller.indiamart.com"))
+                            .unwrap_or(false);
+                        if on_origin {
+                            let cdp_params = serde_json::json!({
+                                "expression": "fetch('https://seller.indiamart.com/favicon.ico', { method: 'HEAD', credentials: 'include', cache: 'no-store' }).catch(() => {})",
+                                "awaitPromise": false,
+                                "returnByValue": false
+                            })
+                            .to_string();
+                            let _ = call_cdp_method(&win, "Runtime.evaluate", cdp_params).await;
+                        }
+                    }
+                }
             });
 
             loop {

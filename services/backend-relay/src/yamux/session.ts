@@ -46,19 +46,24 @@ export class YamuxStream extends Duplex {
   } = { chunks: [], callbacks: [] };
 
   constructor(session: YamuxSession, id: number, initiatedByLocal: boolean) {
-    super();
+    super({ highWaterMark: INITIAL_STREAM_WINDOW });
     this.session = session;
     this.id = id;
     this.synSent = initiatedByLocal;
     this.ackSent = !initiatedByLocal;
   }
 
-  _read(_size: number): void {
-    if (this.recvConsumed >= INITIAL_STREAM_WINDOW / 2 && !this.remoteClosed) {
-      const delta = this.recvConsumed;
-      this.recvConsumed = 0;
-      this.session.sendHeader(YamuxType.WindowUpdate, 0, this.id, delta);
+  private flushRecvWindowUpdate(threshold = INITIAL_STREAM_WINDOW / 4): void {
+    if (this.remoteClosed) return;
+    const consumed = Math.max(0, this.recvConsumed - this.readableLength);
+    if (consumed >= threshold && consumed > 0) {
+      this.recvConsumed -= consumed;
+      this.session.sendHeader(YamuxType.WindowUpdate, 0, this.id, consumed);
     }
+  }
+
+  _read(_size: number): void {
+    this.flushRecvWindowUpdate(INITIAL_STREAM_WINDOW / 4);
   }
 
   _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
@@ -129,12 +134,8 @@ export class YamuxStream extends Duplex {
     if (this.remoteClosed) return;
     if (payload.length > 0) {
       this.recvConsumed += payload.length;
-      const ok = this.push(payload);
-      if (ok && this.recvConsumed >= INITIAL_STREAM_WINDOW / 2) {
-        const delta = this.recvConsumed;
-        this.recvConsumed = 0;
-        this.session.sendHeader(YamuxType.WindowUpdate, 0, this.id, delta);
-      }
+      this.push(payload);
+      this.flushRecvWindowUpdate(INITIAL_STREAM_WINDOW / 4);
     }
   }
 

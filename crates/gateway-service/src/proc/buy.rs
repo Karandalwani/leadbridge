@@ -183,7 +183,7 @@ pub fn build_buy_json_payload(
     _kw: Option<&str>,
     count: u32,
 ) -> Value {
-    let ptime = Local::now().format("%d-%m-%Y %I:%M:%S").to_string();
+    let ptime = Local::now().format("%d-%m-%Y %H:%M:%S").to_string();
     let pref_url = resolve_pref_url(lead);
     let pref_lc = pref_url.to_ascii_lowercase();
     let default_landing = if pref_lc.contains("pref=foreign") {
@@ -690,8 +690,62 @@ fn is_flag99_retryable(http_status: u16, body_text: &str, parsed: &BuyExecutionR
     opt_i64(&json, &["Flag", "flag", "FLAG"]) == Some(99)
 }
 
-/// Warms the persistent TLS / HTTP/2 socket to `target_url` so the next live buy
-/// avoids cold TCP/TLS handshake latency.
+fn is_waf_or_html_block(status: u16, body: &str) -> bool {
+    if status == 403 || status == 429 {
+        return true;
+    }
+    let trimmed = body.trim_start();
+    status == 200
+        && (trimmed.starts_with('<') || trimmed.contains("<title>Sell on IndiaMART"))
+}
+
+fn reqwest_blocked_slot() -> &'static std::sync::Mutex<Option<Instant>> {
+    use std::sync::{Mutex, OnceLock};
+    static REQWEST_BLOCKED_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    REQWEST_BLOCKED_UNTIL.get_or_init(|| Mutex::new(None))
+}
+
+fn is_reqwest_temporarily_blocked() -> bool {
+    reqwest_blocked_slot()
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|until| Instant::now() < until)
+        .unwrap_or(false)
+}
+
+fn trip_reqwest_block(duration: Duration) {
+    if let Ok(mut g) = reqwest_blocked_slot().lock() {
+        *g = Some(Instant::now() + duration);
+    }
+}
+
+async fn try_direct_reqwest_post(
+    client: &reqwest::Client,
+    target_url: &str,
+    referer: &str,
+    cookie_header: &str,
+    payload: &Value,
+) -> Result<BuyTransportOutput, reqwest::Error> {
+    let resp = apply_chrome_indiamart_headers(client.post(target_url), referer, cookie_header)
+        .json(payload)
+        .send()
+        .await?;
+    let version = format!("{:?}", resp.version());
+    let status = resp.status().as_u16();
+    let headers_summary = collect_diagnostic_headers(resp.headers());
+    let body = resp.text().await.unwrap_or_default();
+    Ok(BuyTransportOutput {
+        status,
+        http_version: version,
+        transport: "reqwest_http2",
+        headers_summary,
+        body,
+    })
+}
+
+/// Warms the persistent TLS / HTTP/2 socket to `target_url` (and the WebView2 fallback bridge
+/// when configured) so the next live buy avoids cold TCP/TLS handshake latency.
 pub async fn warm_indiamart_connection_at(
     client: &reqwest::Client,
     target_url: &str,
@@ -701,40 +755,39 @@ pub async fn warm_indiamart_connection_at(
     if cookie_header.is_empty() {
         return;
     }
-    if target_url == INDIAMART_WARMUP_URL
-        && std::env::var("LEADBRIDGE_DISABLE_CHROMIUM_BRIDGE").as_deref() != Ok("1")
-    {
-        if let Some(cfg_path) = resolve_chromium_bridge_path() {
-            if let Ok(raw) = tokio::fs::read_to_string(&cfg_path).await {
-                if let Ok(cfg) = serde_json::from_str::<ChromiumBridgeConfig>(&raw) {
-                    if let Some(warm_url) = cfg.url.strip_suffix("/contact-buy-now") {
-                        let warm_ep = format!("{warm_url}/warm-bridge");
-                        if let Ok(resp) = client
-                            .post(warm_ep)
-                            .timeout(Duration::from_millis(2500))
-                            .header("Authorization", format!("Bearer {}", cfg.token))
-                            .header("Content-Type", "application/json")
-                            .json(&serde_json::json!({ "cookies": cookies }))
-                            .send()
-                            .await
-                        {
-                            if resp.status().is_success() {
-                                // Chromium bridge holds the warm WebView2 H2 socket; avoid extra /blreact/* hits
-                                return;
-                            }
+    let bridge_future = async {
+        if target_url == INDIAMART_WARMUP_URL
+            && std::env::var("LEADBRIDGE_DISABLE_CHROMIUM_BRIDGE").as_deref() != Ok("1")
+        {
+            if let Some(cfg_path) = resolve_chromium_bridge_path() {
+                if let Ok(raw) = tokio::fs::read_to_string(&cfg_path).await {
+                    if let Ok(cfg) = serde_json::from_str::<ChromiumBridgeConfig>(&raw) {
+                        if let Some(warm_url) = cfg.url.strip_suffix("/contact-buy-now") {
+                            let warm_ep = format!("{warm_url}/warm-bridge");
+                            let _ = client
+                                .post(warm_ep)
+                                .timeout(Duration::from_millis(2500))
+                                .header("Authorization", format!("Bearer {}", cfg.token))
+                                .header("Content-Type", "application/json")
+                                .json(&serde_json::json!({ "cookies": cookies }))
+                                .send()
+                                .await;
                         }
                     }
                 }
             }
         }
-    }
-    let _ = apply_chrome_indiamart_headers(
-        client.post(target_url).timeout(Duration::from_millis(2500)),
-        "https://seller.indiamart.com/bltxn/?pref=foreign",
-        &cookie_header,
-    )
-    .send()
-    .await;
+    };
+    let h2_future = async {
+        let _ = apply_chrome_indiamart_headers(
+            client.post(target_url).timeout(Duration::from_millis(2500)),
+            "https://seller.indiamart.com/bltxn/?pref=foreign",
+            &cookie_header,
+        )
+        .send()
+        .await;
+    };
+    tokio::join!(bridge_future, h2_future);
 }
 
 fn resolve_chromium_bridge_path() -> Option<PathBuf> {
@@ -771,6 +824,8 @@ async fn try_chromium_bridge_post(
     use std::sync::{Mutex, OnceLock};
     static DEAD_BRIDGE_CACHE: OnceLock<Mutex<Option<(String, Option<u32>, Instant)>>> =
         OnceLock::new();
+    static BRIDGE_CFG_CACHE: OnceLock<Mutex<Option<(Instant, ChromiumBridgeConfig)>>> =
+        OnceLock::new();
 
     if std::env::var("LEADBRIDGE_DISABLE_CHROMIUM_BRIDGE").as_deref() == Ok("1") {
         return None;
@@ -778,11 +833,32 @@ async fn try_chromium_bridge_post(
     if !target_url.starts_with("https://") && cfg_path_override.is_none() {
         return None;
     }
-    let cfg_path = cfg_path_override
-        .map(|p| p.to_path_buf())
-        .or_else(resolve_chromium_bridge_path)?;
-    let raw = tokio::fs::read_to_string(&cfg_path).await.ok()?;
-    let cfg: ChromiumBridgeConfig = serde_json::from_str(&raw).ok()?;
+    let cfg: ChromiumBridgeConfig = if cfg_path_override.is_none() {
+        let cached = BRIDGE_CFG_CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(5))
+                    .map(|(_, c)| c.clone())
+            });
+        if let Some(c) = cached {
+            c
+        } else {
+            let cfg_path = resolve_chromium_bridge_path()?;
+            let raw = tokio::fs::read_to_string(&cfg_path).await.ok()?;
+            let parsed_cfg: ChromiumBridgeConfig = serde_json::from_str(&raw).ok()?;
+            if let Ok(mut g) = BRIDGE_CFG_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+                *g = Some((Instant::now(), parsed_cfg.clone()));
+            }
+            parsed_cfg
+        }
+    } else {
+        let cfg_path = cfg_path_override?.to_path_buf();
+        let raw = tokio::fs::read_to_string(&cfg_path).await.ok()?;
+        serde_json::from_str(&raw).ok()?
+    };
     if cfg.url.trim().is_empty() || cfg.token.trim().is_empty() {
         return None;
     }
@@ -807,10 +883,10 @@ async fn try_chromium_bridge_post(
         cookies,
     };
     let send_res = tokio::time::timeout(
-        Duration::from_millis(3400),
+        Duration::from_millis(2400),
         client
             .post(&cfg.url)
-            .timeout(Duration::from_millis(3300))
+            .timeout(Duration::from_millis(2300))
             .header("Authorization", format!("Bearer {}", cfg.token))
             .header("Content-Type", "application/json")
             .json(&req_body)
@@ -822,6 +898,9 @@ async fn try_chromium_bridge_post(
         Ok(Ok(r)) => r,
         Ok(Err(_)) | Err(_) => {
             if cfg_path_override.is_none() {
+                if let Ok(mut g) = BRIDGE_CFG_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+                    *g = None;
+                }
                 if let Ok(mut guard) = DEAD_BRIDGE_CACHE.get_or_init(|| Mutex::new(None)).lock() {
                     *guard = Some((cfg.url, cfg.pid, Instant::now()));
                 }
@@ -995,11 +1074,15 @@ pub async fn execute_contact_buy_now_at(
         frame_dry_run,
         &FLAG99_RETRY_DELAYS,
         None,
+        std::env::var("LEADBRIDGE_PREFER_CHROMIUM_BRIDGE").as_deref() == Ok("1")
+            || is_reqwest_temporarily_blocked(),
     )
     .await
 }
 
-/// Executes `contactBuyNow` against `target_url` with bounded backoff retries on transient `Flag=99` responses.
+/// Executes `contactBuyNow` against `target_url` with direct HTTP/2 as the primary fast path,
+/// instant fallback to the pre-warmed WebView2 bridge on WAF/HTML/403/429/transport errors,
+/// and bounded backoff retries on transient `Flag=99` responses.
 #[allow(clippy::too_many_arguments)]
 async fn execute_contact_buy_now_with_retry_delays(
     client: &reqwest::Client,
@@ -1014,6 +1097,7 @@ async fn execute_contact_buy_now_with_retry_delays(
     frame_dry_run: bool,
     retry_delays: &[Duration],
     bridge_cfg_override: Option<&std::path::Path>,
+    initial_prefer_bridge: bool,
 ) -> BuyExecutionResult {
     // Double safety guard: live buy requires SAFE_DRY_RUN=0 AND explicit live_buy_enabled AND !frame_dry_run
     if safe_dry_run_env || !live_buy_enabled || frame_dry_run {
@@ -1041,44 +1125,75 @@ async fn execute_contact_buy_now_with_retry_delays(
     let total_started = Instant::now();
     let max_attempts = retry_delays.len() + 1;
     let mut transient_net_retries = 0usize;
+    let mut prefer_bridge = initial_prefer_bridge;
 
     for attempt in 0..max_attempts {
         let payload = build_buy_json_payload(glid, lead, kw, count);
-        let transport_out = if let Some(via_bridge) = try_chromium_bridge_post(
-            client,
-            target_url,
-            &referer,
-            &payload,
-            cookies,
-            bridge_cfg_override,
-        )
-        .await
-        {
-            Ok(via_bridge)
-        } else {
-            let resp = apply_chrome_indiamart_headers(
-                client.post(target_url),
+        let transport_out = if prefer_bridge {
+            if let Some(via_bridge) = try_chromium_bridge_post(
+                client,
+                target_url,
                 &referer,
-                &cookie_header,
+                &payload,
+                cookies,
+                bridge_cfg_override,
             )
-            .json(&payload)
-            .send()
-            .await;
-            match resp {
-                Ok(r) => {
-                    let version = format!("{:?}", r.version());
-                    let status = r.status().as_u16();
-                    let headers_summary = collect_diagnostic_headers(r.headers());
-                    let body = r.text().await.unwrap_or_default();
-                    Ok(BuyTransportOutput {
-                        status,
-                        http_version: version,
-                        transport: "reqwest_http2",
-                        headers_summary,
-                        body,
-                    })
+            .await
+            {
+                Ok(via_bridge)
+            } else {
+                try_direct_reqwest_post(client, target_url, &referer, &cookie_header, &payload).await
+            }
+        } else {
+            match try_direct_reqwest_post(client, target_url, &referer, &cookie_header, &payload).await {
+                Ok(out) if is_waf_or_html_block(out.status, &out.body) => {
+                    if bridge_cfg_override.is_none() {
+                        trip_reqwest_block(Duration::from_secs(300));
+                    }
+                    tracing::warn!(
+                        ofr_id = %lead.ETO_OFR_ID,
+                        http_status = out.status,
+                        transport = out.transport,
+                        body_preview = %compact_preview(&out.body, 256),
+                        "Direct HTTP/2 hit WAF/HTML/status block; falling back immediately to WebView2 bridge"
+                    );
+                    if let Some(via_bridge) = try_chromium_bridge_post(
+                        client,
+                        target_url,
+                        &referer,
+                        &payload,
+                        cookies,
+                        bridge_cfg_override,
+                    )
+                    .await
+                    {
+                        Ok(via_bridge)
+                    } else {
+                        Ok(out)
+                    }
                 }
-                Err(err) => Err(err),
+                Ok(out) => Ok(out),
+                Err(err) => {
+                    tracing::warn!(
+                        ofr_id = %lead.ETO_OFR_ID,
+                        error = %err,
+                        "Direct HTTP/2 request failed; attempting immediate WebView2 bridge fallback"
+                    );
+                    if let Some(via_bridge) = try_chromium_bridge_post(
+                        client,
+                        target_url,
+                        &referer,
+                        &payload,
+                        cookies,
+                        bridge_cfg_override,
+                    )
+                    .await
+                    {
+                        Ok(via_bridge)
+                    } else {
+                        Err(err)
+                    }
+                }
             }
         };
 
@@ -1090,6 +1205,10 @@ async fn execute_contact_buy_now_with_retry_delays(
                 if attempt < retry_delays.len() && is_flag99_retryable(out.status, &out.body, &parsed) {
                     let delay = retry_delays[attempt];
                     record_buy_diagnostic(&lead.ETO_OFR_ID, attempt + 1, &out, &parsed);
+                    if out.transport == "reqwest_http2" {
+                        // Retry Flag=99 via real Chromium WebView2 TLS fingerprint when available.
+                        prefer_bridge = true;
+                    }
                     tracing::warn!(
                         ofr_id = %lead.ETO_OFR_ID,
                         attempt = attempt + 1,
@@ -1408,6 +1527,7 @@ mod tests {
             false,
             &delays,
             None,
+            false,
         )
         .await;
         assert_eq!(res1.outcome, EventOutcome::Bought);
@@ -1427,6 +1547,7 @@ mod tests {
             false,
             &delays,
             None,
+            false,
         )
         .await;
         assert_eq!(res2.outcome, EventOutcome::Failed);
@@ -1521,6 +1642,7 @@ mod tests {
             false,
             &[],
             Some(&cfg_path),
+            true,
         )
         .await;
 
@@ -1530,6 +1652,184 @@ mod tests {
             Some("Bridge Buyer")
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn routes_via_direct_http2_first_and_falls_back_to_bridge_on_html_block() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let direct_srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = direct_listener.accept().await else {
+                return;
+            };
+            let mut tmp = [0u8; 4096];
+            let _ = sock.read(&mut tmp).await;
+            let body = "<!DOCTYPE html><html><title>Sell on IndiaMART</title></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge_addr = bridge_listener.local_addr().unwrap();
+        let bridge_srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = bridge_listener.accept().await else {
+                return;
+            };
+            let mut tmp = [0u8; 4096];
+            let _ = sock.read(&mut tmp).await;
+            let body = serde_json::json!({
+                "status": 200,
+                "headers": [["webhost", "seller-india-instance-bl-1a"]],
+                "body": r#"{"Flag":1,"Status":"Success","Data":{"GLUSR_NAME":"Bridge Fallback Buyer"}}"#
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("chromium-bridge.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "url": format!("http://{}/contact-buy-now", bridge_addr),
+                "token": "test-secret"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let lead = sample_buy_lead("USA", "US");
+        let cookies = vec![PortalCookie {
+            name: "im_iss".into(),
+            value: "t=jwt".into(),
+            domain: ".indiamart.com".into(),
+            path: "/".into(),
+            http_only: true,
+            secure: true,
+        }];
+        let res = execute_contact_buy_now_with_retry_delays(
+            &client,
+            &format!("http://{}/blreact/contactBuyNow", direct_addr),
+            "12877582",
+            &lead,
+            &cookies,
+            Some("hgh"),
+            1,
+            false,
+            true,
+            false,
+            &[],
+            Some(&cfg_path),
+            false,
+        )
+        .await;
+
+        assert_eq!(res.outcome, EventOutcome::Bought);
+        assert_eq!(
+            res.buyer.as_ref().and_then(|b| b.GLUSR_NAME.as_deref()),
+            Some("Bridge Fallback Buyer")
+        );
+        direct_srv.abort();
+        bridge_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_http2_skips_bridge_when_healthy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let direct_srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = direct_listener.accept().await else {
+                return;
+            };
+            let mut tmp = [0u8; 4096];
+            let _ = sock.read(&mut tmp).await;
+            let body = r#"{"Flag":1,"Status":"Success","Data":{"GLUSR_NAME":"Fast H2 Buyer"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let bridge_hit = Arc::new(AtomicBool::new(false));
+        let bridge_hit_srv = Arc::clone(&bridge_hit);
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge_addr = bridge_listener.local_addr().unwrap();
+        let bridge_srv = tokio::spawn(async move {
+            if let Ok((_sock, _)) = bridge_listener.accept().await {
+                bridge_hit_srv.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("chromium-bridge.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "url": format!("http://{}/contact-buy-now", bridge_addr),
+                "token": "test-secret"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let lead = sample_buy_lead("USA", "US");
+        let cookies = vec![PortalCookie {
+            name: "im_iss".into(),
+            value: "t=jwt".into(),
+            domain: ".indiamart.com".into(),
+            path: "/".into(),
+            http_only: true,
+            secure: true,
+        }];
+        let res = execute_contact_buy_now_with_retry_delays(
+            &client,
+            &format!("http://{}/blreact/contactBuyNow", direct_addr),
+            "12877582",
+            &lead,
+            &cookies,
+            Some("hgh"),
+            1,
+            false,
+            true,
+            false,
+            &[],
+            Some(&cfg_path),
+            false,
+        )
+        .await;
+
+        assert_eq!(res.outcome, EventOutcome::Bought);
+        assert_eq!(
+            res.buyer.as_ref().and_then(|b| b.GLUSR_NAME.as_deref()),
+            Some("Fast H2 Buyer")
+        );
+        assert!(!bridge_hit.load(Ordering::SeqCst));
+        direct_srv.abort();
+        bridge_srv.abort();
     }
 
     #[tokio::test]
@@ -1616,6 +1916,7 @@ mod tests {
             false,
             &[],
             Some(&cfg_path),
+            true,
         )
         .await;
 

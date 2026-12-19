@@ -43,6 +43,9 @@ interface ActiveGatewaySession {
   pingTimer: NodeJS.Timeout | null;
   latencyMs: number | null;
   connectedAt: string;
+  lastProcRxAtMs: number;
+  procWriteChain: Promise<void>;
+  procWriteInFlight: number;
   cycles: number;
   pickupCount: number;
 }
@@ -152,10 +155,11 @@ interface AdaptivePollState {
   extraDelayMs: number;
   nextAllowedAtMs: number;
   consecutive429: number;
+  successStreak: number;
 }
 
 export class ImCoordinator {
-  private readonly wss = new WebSocketServer({ noServer: true });
+  private readonly wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   private readonly sessions = new Map<string, ActiveGatewaySession>();
   private readonly safeDryRun: boolean;
   private readonly pingIntervalMs: number;
@@ -169,6 +173,11 @@ export class ImCoordinator {
   private readonly lastUserDetAttemptByAccount = new Map<string, number>();
   private readonly rateLimitByAccount = new Map<string, AccountRateLimitState>();
   private readonly adaptivePollByAccount = new Map<string, AdaptivePollState>();
+  private readonly accountPollTickById = new Map<string, number>();
+  private readonly emptyCatalogStreakByAccount = new Map<string, number>();
+  private readonly lastCatalogPollTickByAccount = new Map<string, number>();
+  private readonly pendingCatchupPageByAccountFeed = new Map<string, number>();
+  private readonly lastForeignPollAtByAccount = new Map<string, number>();
   private readonly initialPollDoneByAccount = new Set<string>();
   private readonly lastManualPollByAccount = new Map<string, number>();
   private readonly xmppByUser = new Map<string, IndiaMartXmppClient>();
@@ -196,7 +205,7 @@ export class ImCoordinator {
     );
     const defaultPollMs =
       process.env.VERIFY_INDIAMART_LIVE === '1'
-        ? Math.max(4_000, Number(process.env.IM_POLL_INTERVAL_MS || 7_000))
+        ? Math.max(4_000, Number(process.env.IM_POLL_INTERVAL_MS || 8_500))
         : 0;
     this.autoPollIntervalMs = opts?.autoPollIntervalMs ?? defaultPollMs;
     this.enableXmpp =
@@ -406,6 +415,7 @@ export class ImCoordinator {
 
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       ws.on('error', () => {});
+      socket.setNoDelay?.(true);
       const wsStream = createWebSocketStream(ws);
       wsStream.on('error', () => {});
       const yamux = new YamuxSession(wsStream, { isServer: true });
@@ -434,6 +444,9 @@ export class ImCoordinator {
       pingTimer: null,
       latencyMs: null,
       connectedAt: new Date().toISOString(),
+      lastProcRxAtMs: Date.now(),
+      procWriteChain: Promise.resolve(),
+      procWriteInFlight: 0,
       cycles: 0,
       pickupCount: 0,
     };
@@ -455,9 +468,34 @@ export class ImCoordinator {
 
     this.emitDeviceList(device.user_id);
 
-    // Periodic Yamux Ping heartbeat
+    // Periodic Yamux Ping heartbeat + stalled procStream watchdog
     session.pingTimer = setInterval(async () => {
       if (yamux.closed) return;
+      const stallMs = Math.max(65_000, this.pingIntervalMs * 4);
+      if (
+        this.usesRealIndiaMartHttp &&
+        session.procStream &&
+        Date.now() - session.lastProcRxAtMs > stallMs
+      ) {
+        const silentSec = Math.round((Date.now() - session.lastProcRxAtMs) / 1000);
+        this.db.recordGatewayEvent({
+          userId: device.user_id,
+          accountId: session.accountId,
+          sid: device.sid,
+          direction: 'mux',
+          frameType: 'ProcStalled',
+          summary: `No proc telemetry for ${silentSec}s — resetting tunnel`,
+          payload: { sid: device.sid, epoch: session.epoch, silentSec },
+        });
+        this.sockets.emitToUser(device.user_id, 'autopick-telemetry', {
+          running: Boolean(this.xmppByUser.get(device.user_id)?.isOnline()),
+          syncing: false,
+          log: `Gateway proc stream stalled (${silentSec}s silent) — resetting tunnel for recovery`,
+          ts: new Date().toISOString(),
+        });
+        yamux.goAway();
+        return;
+      }
       try {
         const rtt = await yamux.ping();
         session.latencyMs = rtt;
@@ -504,10 +542,50 @@ export class ImCoordinator {
     });
   }
 
+  private writeProcFrame(session: ActiveGatewaySession, frame: ToDevice | OpenFrame): Promise<void> {
+    if (session.procWriteInFlight === 0) {
+      const stream = session.procStream;
+      if (!stream || session.yamux.closed) {
+        return Promise.reject(new Error('Gateway proc stream is not active'));
+      }
+      session.procWriteInFlight += 1;
+      const direct = writeFrame(stream, frame).finally(() => {
+        session.procWriteInFlight = Math.max(0, session.procWriteInFlight - 1);
+      });
+      session.procWriteChain = direct.catch(() => {});
+      return direct;
+    }
+    session.procWriteInFlight += 1;
+    const next = session.procWriteChain
+      .then(async () => {
+        const stream = session.procStream;
+        if (!stream || session.yamux.closed) {
+          throw new Error('Gateway proc stream is not active');
+        }
+        await writeFrame(stream, frame);
+      })
+      .finally(() => {
+        session.procWriteInFlight = Math.max(0, session.procWriteInFlight - 1);
+      });
+    session.procWriteChain = next.catch(() => {});
+    return next;
+  }
+
   private async openProcStream(session: ActiveGatewaySession): Promise<void> {
     const stream = session.yamux.openStream();
     stream.on('error', () => {});
+    stream.on('close', () => {
+      if (session.procStream === stream) {
+        session.procStream = null;
+      }
+    });
+    stream.on('end', () => {
+      if (session.procStream === stream) {
+        session.procStream = null;
+      }
+    });
     session.procStream = stream;
+    session.lastProcRxAtMs = Date.now();
     const acct = session.accountId ?? 'unlinked';
 
     const openFrame: OpenFrame = {
@@ -515,7 +593,7 @@ export class ImCoordinator {
       acct,
       epoch: session.epoch,
     };
-    await writeFrame(stream, openFrame);
+    await this.writeProcFrame(session, openFrame);
 
     const reader = new FrameReader();
     stream.on('data', (chunk: Buffer) => {
@@ -547,6 +625,47 @@ export class ImCoordinator {
     }
 
     await this.syncAccountStateToSession(session);
+    if (this.usesRealIndiaMartHttp) {
+      void this.replayRecentIncomingLeads(session).catch(() => {});
+    }
+  }
+
+  private async replayRecentIncomingLeads(session: ActiveGatewaySession): Promise<void> {
+    const acctRow = this.db.getActiveAccount(session.userId);
+    if (!acctRow || !session.procStream || session.yamux.closed) return;
+    let autoAcquire = true;
+    try {
+      const b = acctRow.behavior_json ? JSON.parse(acctRow.behavior_json) : {};
+      autoAcquire = Boolean(b?.autopilotRunning && b?.mode === 'auto');
+    } catch {
+      autoAcquire = false;
+    }
+    if (!autoAcquire) return;
+
+    const cutoffIso = new Date(Date.now() - 90_000).toISOString();
+    const pending = this.db.db
+      .prepare(
+        `SELECT raw_json FROM leads
+         WHERE user_id = ? AND account_id = ? AND status = 'incoming' AND created_at >= ?
+         ORDER BY cursor_a DESC
+         LIMIT 25`
+      )
+      .all(session.userId, acctRow.id, cutoffIso) as Array<{ raw_json: string }>;
+
+    for (const row of pending) {
+      if (!session.procStream || session.yamux.closed) break;
+      try {
+        const parsed = JSON.parse(row.raw_json) as IndiaMartLead;
+        if (parsed?.ETO_OFR_ID) {
+          await this.dispatchLeadForUser(session.userId, parsed, {
+            forceDryRun: this.safeDryRun,
+            source: 'background',
+          });
+        }
+      } catch {
+        // Skip invalid historical JSON
+      }
+    }
   }
 
   private async persistUpdatedCookies(
@@ -718,7 +837,7 @@ export class ImCoordinator {
     ];
 
     for (const f of frames) {
-      await writeFrame(session.procStream, f);
+      await this.writeProcFrame(session, f);
       this.db.recordGatewayEvent({
         userId: session.userId,
         accountId: acct,
@@ -732,6 +851,7 @@ export class ImCoordinator {
   }
 
   private handleFromDevice(session: ActiveGatewaySession, msg: FromDevice): void {
+    session.lastProcRxAtMs = Date.now();
     this.db.recordGatewayEvent({
       userId: session.userId,
       accountId: session.accountId,
@@ -894,14 +1014,6 @@ export class ImCoordinator {
       }
     }
 
-    const saved = this.db.upsertLead({
-      userId,
-      accountId: acctRow.id,
-      lead: enrichedLead,
-      status: 'incoming',
-      matchedKeyword: opts?.kw ?? null,
-    });
-
     const activeSession = Array.from(this.sessions.values()).find(
       (s) => s.userId === userId && s.procStream && !s.yamux.closed
     );
@@ -917,7 +1029,18 @@ export class ImCoordinator {
         country: enrichedLead.GLUSR_COUNTRY,
         dry_run: dryRun,
       };
-      await writeFrame(activeSession.procStream, frame);
+      // Write ToDevice::buy onto the wire immediately BEFORE synchronous SQLite upsert so
+      // network dispatch overlaps with persistence (saves ~4-32ms on 0-sec hot leads).
+      const writePromise = this.writeProcFrame(activeSession, frame);
+      writePromise.catch(() => {});
+      const saved = this.db.upsertLead({
+        userId,
+        accountId: acctRow.id,
+        lead: enrichedLead,
+        status: 'incoming',
+        matchedKeyword: opts?.kw ?? null,
+      });
+      await writePromise;
       this.sockets.emitToUser(userId, 'monitor-lead', saved);
       this.db.recordGatewayEvent({
         userId,
@@ -935,6 +1058,13 @@ export class ImCoordinator {
       return { saved, pushedToGateway: true, dryRun };
     }
 
+    const saved = this.db.upsertLead({
+      userId,
+      accountId: acctRow.id,
+      lead: enrichedLead,
+      status: 'incoming',
+      matchedKeyword: opts?.kw ?? null,
+    });
     this.sockets.emitToUser(userId, 'monitor-lead', saved);
     return { saved, pushedToGateway: false, dryRun };
   }
@@ -1190,9 +1320,16 @@ export class ImCoordinator {
       return { freshCount: 0 };
     }
 
-    const existingRows = this.db.db
-      .prepare('SELECT ofr_id FROM leads WHERE user_id = ? AND account_id = ?')
-      .all(userId, acctRow.id) as Array<{ ofr_id: string }>;
+    const candidateIds = Array.from(new Set(leads.map((l) => l.ETO_OFR_ID).filter(Boolean)));
+    const placeholders = candidateIds.map(() => '?').join(',');
+    const existingRows =
+      candidateIds.length > 0
+        ? (this.db.db
+            .prepare(
+              `SELECT ofr_id FROM leads WHERE user_id = ? AND account_id = ? AND ofr_id IN (${placeholders})`
+            )
+            .all(userId, acctRow.id, ...candidateIds) as Array<{ ofr_id: string }>)
+        : [];
     const existingIds = new Set(existingRows.map((r) => r.ofr_id));
 
     const freshLeads = leads.filter((lead) => !existingIds.has(lead.ETO_OFR_ID));
@@ -1200,8 +1337,13 @@ export class ImCoordinator {
     const autoAcquire = Boolean(behavior?.autopilotRunning && behavior?.mode === 'auto');
 
     if (autoAcquire) {
+      const prioritizedLeads = [...freshLeads].sort((a, b) => {
+        const aForeign = isForeignCountryLead(a) ? 0 : 1;
+        const bForeign = isForeignCountryLead(b) ? 0 : 1;
+        return aForeign - bForeign;
+      });
       await Promise.all(
-        freshLeads.map((lead) =>
+        prioritizedLeads.map((lead) =>
           this.dispatchLeadForUser(userId, lead, {
             forceDryRun: this.safeDryRun,
             source,
@@ -1395,24 +1537,30 @@ export class ImCoordinator {
         this.lastManualPollByAccount.set(rateLimitKey, Date.now());
       }
 
-      if (opts?.background && this.usesRealIndiaMartHttp && xmppOnline && !autoAcquireEnabled) {
-        const idleMinMs = Math.max(30_000, Number(process.env.IM_POLL_IDLE_MS || 180_000));
+      if (opts?.background && this.usesRealIndiaMartHttp && xmppOnline) {
+        const backupMinMs = autoAcquireEnabled
+          ? Math.max(8_500, Number(process.env.IM_POLL_XMPP_BACKUP_MS || 15_000))
+          : Math.max(8_000, Number(process.env.IM_POLL_IDLE_MS || 15_000));
         const lastIdlePoll = (this as unknown as { lastIdlePollByAcct?: Map<string, number> })
           .lastIdlePollByAcct ??= new Map<string, number>();
         const prev = lastIdlePoll.get(acctRow.id) ?? 0;
-        if (Date.now() - prev < idleMinMs) {
+        if (Date.now() - prev < backupMinMs) {
           return {
             ok: true,
             fetchedCount: 0,
             newCount: 0,
             balance: null,
-            message: 'Autopilot paused; XMPP push active and background HTTP poll throttled',
+            message: autoAcquireEnabled
+              ? 'XMPP real-time push active; backup HTTP poll paced to avoid 429'
+              : 'Autopilot paused; XMPP push active and background HTTP poll throttled',
           };
         }
         lastIdlePoll.set(acctRow.id, Date.now());
       }
 
       const tick = this.pollTick++;
+      const acctTick = this.accountPollTickById.get(acctRow.id) ?? 0;
+      this.accountPollTickById.set(acctRow.id, acctTick + 1);
       const accountLocPref = extractLocPrefFromCookieHeader(cookieHeader);
       const effectiveSettings = this.db.getEffectiveUserSettings(userId);
       const recentFeedMode: 'all' | 'recommended' =
@@ -1431,10 +1579,13 @@ export class ImCoordinator {
         skipDomestic: effectiveSettings.skip_domestic,
         includeIndia,
       });
+      const emptyCatalogStreak = this.emptyCatalogStreakByAccount.get(acctRow.id) ?? 0;
       const realManualSchedule: PollTaskSpec[] = [
         { pref: 'recent', fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode } },
-        { pref: 'foreign', fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode } },
-        ...(catalogViewEnabled
+        ...(effectiveSettings.skip_foreign
+          ? [{ pref: 'relevant' as const, fetchOpts: { start: 1, end: 20, inbox: 'P' as const, recentFeedMode } }]
+          : [{ pref: 'foreign' as const, fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode } }]),
+        ...(catalogViewEnabled && emptyCatalogStreak < 1
           ? [
               {
                 pref: 'catalog' as const,
@@ -1442,26 +1593,75 @@ export class ImCoordinator {
               },
             ]
           : []),
-        { pref: 'relevant', fetchOpts: { start: 1, end: 20, inbox: 'P' as const, recentFeedMode } },
       ];
       const isInitialConnectBackground =
         Boolean(opts?.background) &&
         this.usesRealIndiaMartHttp &&
         !this.initialPollDoneByAccount.has(acctRow.id);
 
+      const pendingRecentPage = this.pendingCatchupPageByAccountFeed.get(`${acctRow.id}:recent`);
+      const pendingForeignPage = this.pendingCatchupPageByAccountFeed.get(`${acctRow.id}:foreign`);
+      let scheduledBgTask = realBackgroundSchedule[acctTick % realBackgroundSchedule.length];
+      if (scheduledBgTask?.pref === 'catalog') {
+        const emptyStreak = this.emptyCatalogStreakByAccount.get(acctRow.id) ?? 0;
+        const lastCatTick = this.lastCatalogPollTickByAccount.get(acctRow.id) ?? -99;
+        if (emptyStreak >= 2 && acctTick - lastCatTick < 12) {
+          const fallbackPref: IndiaMartFeedPref =
+            !effectiveSettings.skip_foreign &&
+            (accountLocPref.trim() === '3' || effectiveSettings.skip_domestic || !includeIndia)
+              ? 'foreign'
+              : 'recent';
+          scheduledBgTask = {
+            pref: fallbackPref,
+            fetchOpts: { start: 1, end: 20, inbox: '', recentFeedMode },
+          };
+        }
+      }
+
+      if (opts?.background && this.usesRealIndiaMartHttp) {
+        if (pendingRecentPage && pendingRecentPage >= 2) {
+          const start = (pendingRecentPage - 1) * 20 + 1;
+          scheduledBgTask = {
+            pref: 'recent',
+            fetchOpts: { start, end: start + 19, inbox: '', recentFeedMode },
+          };
+        } else if (pendingForeignPage && pendingForeignPage >= 2) {
+          const start = (pendingForeignPage - 1) * 20 + 1;
+          scheduledBgTask = {
+            pref: 'foreign',
+            fetchOpts: { start, end: start + 19, inbox: '', recentFeedMode },
+          };
+        } else if (
+          xmppOnline &&
+          scheduledBgTask?.pref === 'foreign' &&
+          Date.now() - (this.lastForeignPollAtByAccount.get(acctRow.id) ?? 0) < 45_000
+        ) {
+          // XMPP pushes live export leads immediately; shift redundant HTTP foreign ticks to
+          // `recent` (ALL_LOCATION, which covers both domestic and export) so items never churn past #20.
+          scheduledBgTask = {
+            pref: 'recent',
+            fetchOpts: { start: 1, end: 20, inbox: '', recentFeedMode },
+          };
+        }
+      }
+
+      const initialBgTasks: PollTaskSpec[] = [
+        {
+          pref:
+            xmppOnline ||
+            effectiveSettings.skip_foreign ||
+            (includeIndia && accountLocPref.trim() !== '3')
+              ? 'recent'
+              : 'foreign',
+          fetchOpts: { start: 1, end: 20, inbox: '', recentFeedMode },
+        },
+      ];
+
       const tasks: PollTaskSpec[] = this.usesRealIndiaMartHttp
         ? opts?.background
           ? isInitialConnectBackground
-            ? [
-                {
-                  pref:
-                    effectiveSettings.skip_foreign || (includeIndia && recentFeedMode === 'all')
-                      ? 'recent'
-                      : 'foreign',
-                  fetchOpts: { start: 1, end: 20, inbox: '', recentFeedMode },
-                },
-              ]
-            : [realBackgroundSchedule[tick % realBackgroundSchedule.length]]
+            ? initialBgTasks
+            : [scheduledBgTask]
           : realManualSchedule
         : (opts?.background
             ? tick % 2 === 0
@@ -1471,7 +1671,7 @@ export class ImCoordinator {
           ).map((pref) => ({ pref }));
 
       const dedup = new Map<string, IndiaMartLead>();
-      const pacingMs = this.usesRealIndiaMartHttp ? 1_500 : 0;
+      const pacingMs = this.usesRealIndiaMartHttp ? 2_500 : 0;
 
       for (let i = 0; i < tasks.length; i++) {
         const { pref, fetchOpts } = tasks[i];
@@ -1479,7 +1679,18 @@ export class ImCoordinator {
           await new Promise((r) => setTimeout(r, pacingMs));
         }
 
-        const resp = await this.liveHtmlFetcher(pref, cookieHeader, fetchOpts);
+        let resp: Awaited<ReturnType<LiveHtmlFetcher>>;
+        try {
+          resp = await this.liveHtmlFetcher(pref, cookieHeader, fetchOpts);
+        } catch (err) {
+          return {
+            ok: false,
+            fetchedCount: dedup.size,
+            newCount: 0,
+            balance: null,
+            message: `Transient IndiaMART network error: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
         if (resp.setCookies?.length) {
           const parsedUpdates = parseSetCookieStrings(resp.setCookies);
           if (parsedUpdates.length > 0) {
@@ -1516,22 +1727,24 @@ export class ImCoordinator {
             extraDelayMs: 0,
             nextAllowedAtMs: 0,
             consecutive429: 0,
+            successStreak: 0,
           };
           const nextConsecutive429 = prevAdaptive.consecutive429 + 1;
           const hasExplicitRetry =
             Boolean(resp.retryAfterHeader && Number(resp.retryAfterHeader) > 0) ||
             /"retryAfterSeconds"\s*:\s*\d+/i.test(resp.html);
           const progressiveFallbackSec =
-            nextConsecutive429 === 1 ? 30 : nextConsecutive429 === 2 ? 60 : 180;
+            nextConsecutive429 === 1 ? 90 : nextConsecutive429 === 2 ? 180 : 300;
           const waitSec =
             this.usesRealIndiaMartHttp && !hasExplicitRetry
               ? progressiveFallbackSec
               : rl.retryAfterSeconds;
           const now = Date.now();
           this.adaptivePollByAccount.set(rateLimitKey, {
-            extraDelayMs: Math.min(8_000, prevAdaptive.extraDelayMs + 2_500),
+            extraDelayMs: Math.min(18_000, prevAdaptive.extraDelayMs + 4_500),
             nextAllowedAtMs: now + (waitSec + 2) * 1000,
             consecutive429: nextConsecutive429,
+            successStreak: 0,
           });
           const prevRateLimit = this.rateLimitByAccount.get(rateLimitKey);
           const shouldEmitTelemetry =
@@ -1580,7 +1793,50 @@ export class ImCoordinator {
           };
         }
 
-        for (const lead of extractIndiaMartLeadsFromHtml(resp.html)) {
+        const extractedList = extractIndiaMartLeadsFromHtml(resp.html);
+        if (pref === 'foreign' && (fetchOpts?.start ?? 1) === 1) {
+          this.lastForeignPollAtByAccount.set(acctRow.id, Date.now());
+        }
+        if (pref === 'recent' || pref === 'foreign') {
+          const pageStart = Math.max(1, Math.trunc(fetchOpts?.start ?? 1));
+          const currentPage = Math.floor((pageStart - 1) / 20) + 1;
+          const catchupKey = `${acctRow.id}:${pref}`;
+          if (extractedList.length >= 20 && currentPage < 4) {
+            const pageIds = Array.from(
+              new Set(extractedList.map((l) => l.ETO_OFR_ID).filter(Boolean))
+            );
+            const placeholders = pageIds.map(() => '?').join(',');
+            const knownRows =
+              pageIds.length > 0
+                ? (this.db.db
+                    .prepare(
+                      `SELECT ofr_id FROM leads WHERE user_id = ? AND account_id = ? AND ofr_id IN (${placeholders})`
+                    )
+                    .all(userId, acctRow.id, ...pageIds) as Array<{ ofr_id: string }>)
+                : [];
+            const knownSet = new Set(knownRows.map((r) => r.ofr_id));
+            const unseenCount = pageIds.filter((id) => !knownSet.has(id)).length;
+            if (unseenCount >= 16) {
+              this.pendingCatchupPageByAccountFeed.set(catchupKey, currentPage + 1);
+            } else {
+              this.pendingCatchupPageByAccountFeed.delete(catchupKey);
+            }
+          } else {
+            this.pendingCatchupPageByAccountFeed.delete(catchupKey);
+          }
+        }
+        if (pref === 'catalog') {
+          this.lastCatalogPollTickByAccount.set(acctRow.id, acctTick);
+          if (extractedList.length === 0) {
+            this.emptyCatalogStreakByAccount.set(
+              acctRow.id,
+              (this.emptyCatalogStreakByAccount.get(acctRow.id) ?? 0) + 1
+            );
+          } else {
+            this.emptyCatalogStreakByAccount.set(acctRow.id, 0);
+          }
+        }
+        for (const lead of extractedList) {
           if (!dedup.has(lead.ETO_OFR_ID)) {
             dedup.set(
               lead.ETO_OFR_ID,
@@ -1592,13 +1848,21 @@ export class ImCoordinator {
           this.initialPollDoneByAccount.add(acctRow.id);
           const prevAdaptive = this.adaptivePollByAccount.get(rateLimitKey);
           if (prevAdaptive && prevAdaptive.extraDelayMs > 0) {
-            const decayedExtra = Math.max(0, prevAdaptive.extraDelayMs - 500);
-            this.adaptivePollByAccount.set(rateLimitKey, {
-              extraDelayMs: decayedExtra,
-              nextAllowedAtMs:
-                decayedExtra > 0 ? Date.now() + this.autoPollIntervalMs + decayedExtra : 0,
-              consecutive429: 0,
-            });
+            const nextSuccess = prevAdaptive.successStreak + 1;
+            const shouldDecay = nextSuccess >= 10;
+            const decayedExtra = shouldDecay
+              ? Math.max(0, prevAdaptive.extraDelayMs - 500)
+              : prevAdaptive.extraDelayMs;
+            if (decayedExtra > 0) {
+              this.adaptivePollByAccount.set(rateLimitKey, {
+                extraDelayMs: decayedExtra,
+                nextAllowedAtMs: Date.now() + this.autoPollIntervalMs + decayedExtra,
+                consecutive429: 0,
+                successStreak: shouldDecay ? 0 : nextSuccess,
+              });
+            } else {
+              this.adaptivePollByAccount.delete(rateLimitKey);
+            }
           } else if (prevAdaptive) {
             this.adaptivePollByAccount.delete(rateLimitKey);
           }
@@ -1637,9 +1901,11 @@ export class ImCoordinator {
 
       let balance: IndiaMartBalanceDetails | null = null;
       const lastBalAt = this.lastBalanceSyncByUser.get(userId) ?? 0;
-      const balMinIntervalMs = opts?.background ? 900_000 : 60_000;
+      const balMinIntervalMs = opts?.background ? 1_800_000 : 120_000;
+      const isAdaptiveCooling = this.adaptivePollByAccount.has(rateLimitKey);
       const shouldRefreshBalance =
-        !opts?.background || Date.now() - lastBalAt > balMinIntervalMs;
+        (!opts?.background || (!isAdaptiveCooling && Date.now() - lastBalAt > balMinIntervalMs)) &&
+        Date.now() - lastBalAt > 60_000;
 
       if (shouldRefreshBalance && process.env.VERIFY_INDIAMART_LIVE === '1') {
         try {
@@ -2064,6 +2330,7 @@ export function enrichLeadBuyMetadata(
     ...lead,
     PREF: lead.PREF ?? resolvedPref,
     ...(isCatalog ? { IS_CATALOG_VIEW: true } : {}),
+    ...(opts?.source && !rec.SOURCE ? { SOURCE: opts.source } : {}),
     ...(rec.tsearch_text ? {} : { tsearch_text: tsearchText }),
     ...(rec.landingPage ? {} : { landingPage }),
     ...(rec.bl_page_location ? {} : { bl_page_location: blPageLocation }),
