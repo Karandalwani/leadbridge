@@ -146,6 +146,18 @@ export function createAutopickRouter(
             probe.status >= 400 ||
             (probe.status >= 300 && (loc.includes('login') || loc.includes('signin') || loc.includes('seller.indiamart.com/')))
           ) {
+            const bodyPreview = await probe
+              .text()
+              .then((t) => t.slice(0, 220).replace(/\s+/g, ' '))
+              .catch(() => '');
+            console.warn('[autopick/cookies] live probe failed', {
+              status: probe.status,
+              server: probe.headers.get('server'),
+              via: probe.headers.get('via'),
+              contentType: probe.headers.get('content-type'),
+              location: loc || null,
+              bodyPreview,
+            });
             res.status(400).json({
               verified: false,
               code: 'verify_failed',

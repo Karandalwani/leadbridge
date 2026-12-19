@@ -26,6 +26,7 @@ import type { ImCoordinator } from '../relay/im-coordinator.js';
 import type { LiveSocketHub } from '../relay/socket.js';
 import type { FilterSettings } from '../yamux/frames.js';
 import { verifyAdminSecret } from './updates.js';
+import { WebSocket } from 'ws';
 
 const ADMIN_SESSION_TTL_MS = 12 * 3600_000;
 const BOOT_NONCE = crypto.randomBytes(16).toString('hex');
@@ -199,6 +200,166 @@ export function createAdminRouter(
       ...overview,
       onlineDevices,
       plansCount: plans.length,
+    });
+  });
+
+  router.get('/admin/diag-indiamart', requireAdmin, async (_req, res) => {
+    const checks: Array<{ name: string; url: string; init: RequestInit }> = [
+      {
+        name: 'bltxn_minimal',
+        url: 'https://seller.indiamart.com/bltxn/?pref=relevant',
+        init: {
+          method: 'GET',
+          redirect: 'manual',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          },
+          signal: AbortSignal.timeout(8_000),
+        },
+      },
+      {
+        name: 'bltxn_chrome',
+        url: 'https://seller.indiamart.com/bltxn/?pref=relevant',
+        init: {
+          method: 'GET',
+          redirect: 'manual',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            Accept:
+              'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'sec-ch-ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+            'sec-ch-ua-mobile': '?0',
+            'sec-ch-ua-platform': '"Windows"',
+            'sec-fetch-dest': 'document',
+            'sec-fetch-mode': 'navigate',
+            'sec-fetch-site': 'same-origin',
+            'upgrade-insecure-requests': '1',
+            Referer: 'https://seller.indiamart.com/',
+          },
+          signal: AbortSignal.timeout(8_000),
+        },
+      },
+      {
+        name: 'getBuyLeadBalanceData',
+        url: 'https://seller.indiamart.com/blreact/getBuyLeadBalanceData',
+        init: {
+          method: 'POST',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Content-Type': 'application/json',
+            Origin: 'https://seller.indiamart.com',
+            Referer: 'https://seller.indiamart.com/bltxn/?pref=relevant',
+          },
+          body: JSON.stringify({
+            glusrid: '0',
+            token: 'imobile@15061981',
+            modid: 'MY',
+            bl_credits_curweek: '1',
+          }),
+          signal: AbortSignal.timeout(8_000),
+        },
+      },
+      {
+        name: 'getBLDisplayData',
+        url: 'https://seller.indiamart.com/blreact/getBLDisplayData',
+        init: {
+          method: 'POST',
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Content-Type': 'application/json',
+            Accept: '*/*',
+            'Accept-Language': 'en-US,en;q=0.9',
+            Origin: 'https://seller.indiamart.com',
+            Referer: 'https://seller.indiamart.com/bltxn/?pref=relevant',
+            'sec-fetch-dest': 'empty',
+            'sec-fetch-mode': 'cors',
+            'sec-fetch-site': 'same-origin',
+          },
+          body: JSON.stringify({ glusrid: '0', start: 1, end: 1 }),
+          signal: AbortSignal.timeout(8_000),
+        },
+      },
+    ];
+
+    const httpResults = await Promise.all(
+      checks.map(async (c) => {
+        const t0 = Date.now();
+        try {
+          const r = await fetch(c.url, c.init);
+          const bodyPreview = (await r.text()).slice(0, 220).replace(/\s+/g, ' ');
+          return {
+            name: c.name,
+            status: r.status,
+            ms: Date.now() - t0,
+            server: r.headers.get('server'),
+            via: r.headers.get('via'),
+            contentType: r.headers.get('content-type'),
+            location: r.headers.get('location'),
+            bodyPreview,
+          };
+        } catch (err) {
+          return { name: c.name, error: String(err), ms: Date.now() - t0 };
+        }
+      })
+    );
+
+    const xmppResult = await new Promise<Record<string, unknown>>((resolve) => {
+      const t0 = Date.now();
+      let settled = false;
+      const done = (payload: Record<string, unknown>) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ...payload, ms: Date.now() - t0 });
+      };
+      const ws = new WebSocket('wss://imchat.indiamart.com/ws', ['xmpp'], {
+        handshakeTimeout: 6_000,
+        perMessageDeflate: false,
+        headers: {
+          Origin: 'https://seller.indiamart.com',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+      });
+      const timer = setTimeout(() => {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        done({ status: 'timeout' });
+      }, 7_000);
+      ws.once('open', () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        done({ status: 'open', protocol: ws.protocol });
+      });
+      ws.once('unexpected-response', (_req, response) => {
+        done({
+          status: 'unexpected_response',
+          httpStatus: response.statusCode,
+          server: response.headers.server ?? null,
+          via: response.headers.via ?? null,
+        });
+        response.resume();
+      });
+      ws.once('error', (err) => {
+        done({ status: 'error', error: String(err) });
+      });
+    });
+
+    res.json({
+      region: process.env.RAILWAY_REGION ?? null,
+      http: httpResults,
+      xmpp: xmppResult,
     });
   });
 
