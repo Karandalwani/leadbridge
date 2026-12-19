@@ -1180,35 +1180,57 @@ export class ImCoordinator {
     const cookies = this.db.decryptCookies(acct.cookies_enc);
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
     const glid = acct.glid;
-    const specs: Array<{ name: string; pref: IndiaMartFeedPref; fetchOpts: LiveFetchOptions }> = [
-      { name: 'foreign_recent_p1', pref: 'foreign', fetchOpts: { start: 1, end: 20, inbox: '', locPref: '3' } },
-      { name: 'foreign_relevant_p1', pref: 'foreign', fetchOpts: { start: 1, end: 20, inbox: 'P', locPref: '3' } },
-      { name: 'foreign_catalog_p1', pref: 'catalog', fetchOpts: { start: 1, end: 20, inbox: '', locPref: '3' } },
+    const baseHeaders = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Content-Type': 'application/json',
+      Accept: '*/*',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Origin: 'https://seller.indiamart.com',
+      Referer: 'https://seller.indiamart.com/bltxn/?pref=foreign',
+      'sec-fetch-dest': 'empty',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-site': 'same-origin',
+      Cookie: cookieHeader,
+    };
+    const jsonSpecs: Array<{ name: string; payload: Record<string, unknown> }> = [
+      { name: 'lp3_pcl1_empty', payload: { ...buildBLDisplayDataPayload(glid, 'foreign', { start: 1, end: 20, inbox: '', locPref: '3' }) } },
+      { name: 'lp3_pcl0_empty', payload: { ...buildBLDisplayDataPayload(glid, 'foreign', { start: 1, end: 20, inbox: '', locPref: '3' }), pref_city_lead: 0 } },
+      { name: 'lp3_pcl1_notype', payload: { ...buildBLDisplayDataPayload(glid, 'foreign', { start: 1, end: 20, inbox: '', locPref: '3' }), offer_type: '' } },
+      { name: 'lp1_pcl1_empty', payload: { ...buildBLDisplayDataPayload(glid, 'recent', { start: 1, end: 20, inbox: '', locPref: '1', recentFeedMode: 'all' }) } },
+      { name: 'lp1_pcl0_empty', payload: { ...buildBLDisplayDataPayload(glid, 'recent', { start: 1, end: 20, inbox: '', locPref: '1', recentFeedMode: 'recommended' }) } },
+      { name: 'lp3_pcl1_p1_40', payload: { ...buildBLDisplayDataPayload(glid, 'foreign', { start: 1, end: 40, inbox: '', locPref: '3' }), pref_city_lead: 0, is_mobnum: '' } },
     ];
+    const summarize = (list: Array<Record<string, unknown>>) => {
+      const countries: Record<string, number> = {};
+      for (const item of list) {
+        const c = String(item.GLUSR_COUNTRY ?? item.FK_GL_COUNTRY_ISO ?? 'unknown').trim() || 'unknown';
+        countries[c] = (countries[c] ?? 0) + 1;
+      }
+      return {
+        count: list.length,
+        countries,
+        sample: list.slice(0, 6).map((item) => ({
+          id: String(item.ETO_OFR_ID ?? ''),
+          title: String(item.ETO_OFR_TITLE ?? '').slice(0, 50),
+          country: String(item.GLUSR_COUNTRY ?? ''),
+          mob: item.ETO_OFR_BUYER_IS_MOB_VERF ?? null,
+          byLeadType: item.BY_LEAD_TYPE ?? null,
+          date: String(item.BLDATETIME ?? item.ETO_OFR_DATE ?? ''),
+        })),
+      };
+    };
     const results: Array<Record<string, unknown>> = [];
-    for (const sp of specs) {
+    for (const sp of jsonSpecs) {
       const t0 = Date.now();
       try {
-        const payload = buildBLDisplayDataPayload(glid, sp.pref, sp.fetchOpts);
         const r = await this.fetchIndiaMartForUser(
           userId,
           'https://seller.indiamart.com/blreact/getBLDisplayData',
           {
             method: 'POST',
-            headers: {
-              'User-Agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-              'Content-Type': 'application/json',
-              Accept: '*/*',
-              'Accept-Language': 'en-US,en;q=0.9',
-              Origin: 'https://seller.indiamart.com',
-              Referer: `https://seller.indiamart.com/bltxn/?pref=${sp.pref === 'catalog' ? 'catalogviews' : sp.pref}`,
-              'sec-fetch-dest': 'empty',
-              'sec-fetch-mode': 'cors',
-              'sec-fetch-site': 'same-origin',
-              Cookie: cookieHeader,
-            },
-            body: JSON.stringify(payload),
+            headers: baseHeaders,
+            body: JSON.stringify(sp.payload),
             signal: AbortSignal.timeout(12_000),
           }
         );
@@ -1222,35 +1244,55 @@ export class ImCoordinator {
         const list = Array.isArray(parsed?.DisplayList)
           ? (parsed.DisplayList as Array<Record<string, unknown>>)
           : [];
-        const countries: Record<string, number> = {};
-        for (const item of list) {
-          const c = String(item.GLUSR_COUNTRY ?? item.FK_GL_COUNTRY_ISO ?? 'unknown').trim() || 'unknown';
-          countries[c] = (countries[c] ?? 0) + 1;
-        }
         results.push({
           name: sp.name,
           status: r.status,
           viaGateway: r.viaGateway,
           ms: Date.now() - t0,
           code: parsed?.CODE ?? null,
-          message: parsed?.MESSAGE ?? null,
           blPageLocation: parsed?.bl_page_location ?? null,
-          count: list.length,
-          countries,
-          sample: list.slice(0, 5).map((item) => ({
-            id: String(item.ETO_OFR_ID ?? ''),
-            title: String(item.ETO_OFR_TITLE ?? '').slice(0, 60),
-            country: String(item.GLUSR_COUNTRY ?? ''),
-            mob: item.ETO_OFR_BUYER_IS_MOB_VERF ?? null,
-            byLeadType: item.BY_LEAD_TYPE ?? null,
-            date: String(item.BLDATETIME ?? item.ETO_OFR_DATE ?? ''),
-          })),
-          bodyPreview: parsed ? undefined : txt.slice(0, 200).replace(/\s+/g, ' '),
+          ...summarize(list),
         });
       } catch (err) {
         results.push({ name: sp.name, ms: Date.now() - t0, error: String(err) });
       }
-      await new Promise((res) => setTimeout(res, 1200));
+      await new Promise((res) => setTimeout(res, 1500));
+    }
+    // Also check SSR /bltxn/?pref=foreign HTML directly
+    const t0 = Date.now();
+    try {
+      const r = await this.fetchIndiaMartForUser(
+        userId,
+        'https://seller.indiamart.com/bltxn/?pref=foreign',
+        {
+          headers: {
+            Cookie: cookieHeader,
+            'User-Agent': baseHeaders['User-Agent'],
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            Referer: 'https://seller.indiamart.com/',
+          },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(12_000),
+        }
+      );
+      const html = await r.text();
+      const extracted = extractIndiaMartLeadsFromHtml(html) as unknown as Array<Record<string, unknown>>;
+      const locPrefMatch = html.match(/"(?:loc_pref|LocPref)"\s*:\s*"?(\w+)"?/);
+      const pclMatch = html.match(/"pref_city_lead"\s*:\s*(\d+)/);
+      const totalMatch = html.match(/"total_cnt"\s*:\s*"?(\d+)"?|"TOTAL_COUNT"\s*:\s*"?(\d+)"?/i);
+      results.push({
+        name: 'ssr_pref_foreign',
+        status: r.status,
+        viaGateway: r.viaGateway,
+        ms: Date.now() - t0,
+        htmlLen: html.length,
+        locPrefHint: locPrefMatch?.[1] ?? null,
+        pclHint: pclMatch?.[1] ?? null,
+        totalHint: totalMatch?.[1] ?? totalMatch?.[2] ?? null,
+        ...summarize(extracted),
+      });
+    } catch (err) {
+      results.push({ name: 'ssr_pref_foreign', ms: Date.now() - t0, error: String(err) });
     }
     return { glid, results };
   }
