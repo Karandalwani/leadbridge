@@ -113,6 +113,14 @@ export function buildBackgroundPollSchedule(
     pref: 'catalog',
     fetchOpts: { start: 1, end: 20, inbox: '', recentFeedMode },
   };
+  const foreignCatalogTask: PollTaskSpec = {
+    pref: 'catalog',
+    fetchOpts: { start: 1, end: 20, inbox: '', recentFeedMode, locPref: '3' },
+  };
+  const foreignRelevantTask: PollTaskSpec = {
+    pref: 'foreign',
+    fetchOpts: { start: 1, end: 20, inbox: 'P', recentFeedMode },
+  };
   const relevantTask: PollTaskSpec = {
     pref: 'relevant',
     fetchOpts: { start: 1, end: 20, inbox: 'P', recentFeedMode },
@@ -124,8 +132,16 @@ export function buildBackgroundPollSchedule(
       : [recentTask, recentTask, relevantTask];
   }
 
+  // When the user explicitly excludes India (`skipDomestic` or `countries` has no India),
+  // stay strictly on export/foreign feeds so India leads never pollute polling or crowd out exports.
+  if (skipDomestic || !includeIndia) {
+    return catalogView
+      ? [foreignTask, foreignTask, foreignCatalogTask, foreignTask, foreignRelevantTask]
+      : [foreignTask, foreignTask, foreignRelevantTask];
+  }
+
   if (recentFeedMode === 'recommended') {
-    if (locPref.trim() === '3' || skipDomestic || !includeIndia) {
+    if (locPref.trim() === '3') {
       return catalogView
         ? [foreignTask, foreignTask, recentTask, foreignTask, catalogTask, relevantTask]
         : [foreignTask, recentTask, foreignTask, foreignTask, relevantTask, foreignTask];
@@ -135,7 +151,7 @@ export function buildBackgroundPollSchedule(
       : [recentTask, foreignTask, recentTask, foreignTask, recentTask, foreignTask, relevantTask];
   }
 
-  if (locPref.trim() === '3' || skipDomestic || !includeIndia) {
+  if (locPref.trim() === '3') {
     return catalogView
       ? [foreignTask, recentTask, foreignTask, catalogTask, foreignTask, recentTask]
       : [foreignTask, recentTask, foreignTask];
@@ -1434,7 +1450,16 @@ export class ImCoordinator {
       return { freshCount: 0 };
     }
 
-    const candidateIds = Array.from(new Set(leads.map((l) => l.ETO_OFR_ID).filter(Boolean)));
+    const effectiveSettings = this.db.getEffectiveUserSettings(userId);
+    const foreignOnly = isForeignOnlySettings(effectiveSettings);
+    const scopedLeads = foreignOnly
+      ? leads.filter((lead) => !isExplicitDomesticIndiaLead(lead))
+      : leads;
+    if (scopedLeads.length === 0) {
+      return { freshCount: 0 };
+    }
+
+    const candidateIds = Array.from(new Set(scopedLeads.map((l) => l.ETO_OFR_ID).filter(Boolean)));
     const placeholders = candidateIds.map(() => '?').join(',');
     const existingRows =
       candidateIds.length > 0
@@ -1446,7 +1471,7 @@ export class ImCoordinator {
         : [];
     const existingIds = new Set(existingRows.map((r) => r.ofr_id));
 
-    const freshLeads = leads.filter((lead) => !existingIds.has(lead.ETO_OFR_ID));
+    const freshLeads = scopedLeads.filter((lead) => !existingIds.has(lead.ETO_OFR_ID));
     const behavior = acctRow.behavior_json ? JSON.parse(acctRow.behavior_json) : {};
     const autoAcquire = Boolean(behavior?.autopilotRunning && behavior?.mode === 'auto');
 
@@ -1691,12 +1716,8 @@ export class ImCoordinator {
       const recentFeedMode: 'all' | 'recommended' =
         effectiveSettings.recent_feed_mode === 'recommended' ? 'recommended' : 'all';
       const catalogViewEnabled = effectiveSettings.catalog_view !== false;
-      const includeIndia =
-        effectiveSettings.countries.length === 0 ||
-        effectiveSettings.countries.some((c) => {
-          const lc = c.trim().toLowerCase();
-          return lc === 'india' || lc === 'in';
-        });
+      const includeIndia = settingsIncludeIndia(effectiveSettings.countries);
+      const foreignOnly = isForeignOnlySettings(effectiveSettings);
       const realBackgroundSchedule = buildBackgroundPollSchedule(accountLocPref, {
         recentFeedMode,
         catalogView: catalogViewEnabled,
@@ -1705,26 +1726,41 @@ export class ImCoordinator {
         includeIndia,
       });
       const emptyCatalogStreak = this.emptyCatalogStreakByAccount.get(acctRow.id) ?? 0;
-      const realManualSchedule: PollTaskSpec[] = [
-        { pref: 'recent', fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode } },
-        ...(effectiveSettings.skip_foreign
-          ? [{ pref: 'relevant' as const, fetchOpts: { start: 1, end: 20, inbox: 'P' as const, recentFeedMode } }]
-          : [{ pref: 'foreign' as const, fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode } }]),
-        ...(catalogViewEnabled && emptyCatalogStreak < 1
-          ? [
-              {
-                pref: 'catalog' as const,
-                fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode },
-              },
-            ]
-          : []),
-      ];
+      const realManualSchedule: PollTaskSpec[] = foreignOnly
+        ? [
+            { pref: 'foreign' as const, fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode } },
+            { pref: 'foreign' as const, fetchOpts: { start: 1, end: 20, inbox: 'P' as const, recentFeedMode } },
+            ...(catalogViewEnabled && emptyCatalogStreak < 1
+              ? [
+                  {
+                    pref: 'catalog' as const,
+                    fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode, locPref: '3' },
+                  },
+                ]
+              : []),
+          ]
+        : [
+            { pref: 'recent', fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode } },
+            ...(effectiveSettings.skip_foreign
+              ? [{ pref: 'relevant' as const, fetchOpts: { start: 1, end: 20, inbox: 'P' as const, recentFeedMode } }]
+              : [{ pref: 'foreign' as const, fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode } }]),
+            ...(catalogViewEnabled && emptyCatalogStreak < 1
+              ? [
+                  {
+                    pref: 'catalog' as const,
+                    fetchOpts: { start: 1, end: 20, inbox: '' as const, recentFeedMode },
+                  },
+                ]
+              : []),
+          ];
       const isInitialConnectBackground =
         Boolean(opts?.background) &&
         this.usesRealIndiaMartHttp &&
         !this.initialPollDoneByAccount.has(acctRow.id);
 
-      const pendingRecentPage = this.pendingCatchupPageByAccountFeed.get(`${acctRow.id}:recent`);
+      const pendingRecentPage = foreignOnly
+        ? undefined
+        : this.pendingCatchupPageByAccountFeed.get(`${acctRow.id}:recent`);
       const pendingForeignPage = this.pendingCatchupPageByAccountFeed.get(`${acctRow.id}:foreign`);
       let scheduledBgTask = realBackgroundSchedule[acctTick % realBackgroundSchedule.length];
       if (scheduledBgTask?.pref === 'catalog') {
@@ -1732,8 +1768,7 @@ export class ImCoordinator {
         const lastCatTick = this.lastCatalogPollTickByAccount.get(acctRow.id) ?? -99;
         if (emptyStreak >= 2 && acctTick - lastCatTick < 12) {
           const fallbackPref: IndiaMartFeedPref =
-            !effectiveSettings.skip_foreign &&
-            (accountLocPref.trim() === '3' || effectiveSettings.skip_domestic || !includeIndia)
+            foreignOnly || (!effectiveSettings.skip_foreign && accountLocPref.trim() === '3')
               ? 'foreign'
               : 'recent';
           scheduledBgTask = {
@@ -1757,6 +1792,7 @@ export class ImCoordinator {
             fetchOpts: { start, end: start + 19, inbox: '', recentFeedMode },
           };
         } else if (
+          !foreignOnly &&
           xmppOnline &&
           scheduledBgTask?.pref === 'foreign' &&
           Date.now() - (this.lastForeignPollAtByAccount.get(acctRow.id) ?? 0) < 45_000
@@ -1772,10 +1808,11 @@ export class ImCoordinator {
 
       const initialBgTasks: PollTaskSpec[] = [
         {
-          pref:
-            xmppOnline ||
-            effectiveSettings.skip_foreign ||
-            (includeIndia && accountLocPref.trim() !== '3')
+          pref: foreignOnly
+            ? 'foreign'
+            : xmppOnline ||
+                effectiveSettings.skip_foreign ||
+                (includeIndia && accountLocPref.trim() !== '3')
               ? 'recent'
               : 'foreign',
           fetchOpts: { start: 1, end: 20, inbox: '', recentFeedMode },
@@ -2409,6 +2446,28 @@ async function fetchUserDetCookies(
     // Ignore non-JSON body and return any Set-Cookie updates
   }
   return out;
+}
+
+function settingsIncludeIndia(countries: string[]): boolean {
+  return (
+    countries.length === 0 ||
+    countries.some((c) => {
+      const lc = c.trim().toLowerCase();
+      return lc === 'india' || lc === 'in';
+    })
+  );
+}
+
+export function isForeignOnlySettings(settings: Pick<FilterSettings, 'countries' | 'skip_domestic' | 'skip_foreign'>): boolean {
+  return !settings.skip_foreign && (Boolean(settings.skip_domestic) || !settingsIncludeIndia(settings.countries));
+}
+
+export function isExplicitDomesticIndiaLead(lead: IndiaMartLead): boolean {
+  const rec = lead as unknown as Record<string, unknown>;
+  const iso = String(rec.FK_GL_COUNTRY_ISO ?? rec.COUNTRYISO ?? rec.country_iso ?? '').trim().toUpperCase();
+  if (iso) return iso === 'IN';
+  const country = String(lead.GLUSR_COUNTRY ?? '').trim().toLowerCase();
+  return country === 'india' || country === 'in';
 }
 
 function isForeignCountryLead(lead: IndiaMartLead): boolean {

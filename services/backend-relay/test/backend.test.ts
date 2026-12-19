@@ -1588,10 +1588,19 @@ test('parseBuyLeadStanza extracts all offers across multi-message and multi-body
   const verReply = buildXmppIqResponse("<iq id='v1' from='chat.indiamart.com' type='get'><query xmlns='jabber:iq:version'/></iq>");
   assert.ok(verReply && verReply.includes('jabber:iq:version') && verReply.includes('type="result"'));
 
-  const exportSchedule = buildBackgroundPollSchedule('3', { includeIndia: false });
-  assert.ok(exportSchedule.filter((s) => s.pref === 'foreign').length >= 3);
-  assert.ok(exportSchedule.some((s) => s.pref === 'recent'));
-  assert.ok(exportSchedule.some((s) => s.pref === 'catalog'));
+  const exportOnlySchedule = buildBackgroundPollSchedule('3', { includeIndia: false });
+  assert.ok(exportOnlySchedule.filter((s) => s.pref === 'foreign').length >= 3);
+  assert.ok(!exportOnlySchedule.some((s) => s.pref === 'recent'));
+  assert.ok(exportOnlySchedule.some((s) => s.pref === 'catalog' && s.fetchOpts?.locPref === '3'));
+
+  const exportOnlySkipDom = buildBackgroundPollSchedule('1', { skipDomestic: true });
+  assert.ok(!exportOnlySkipDom.some((s) => s.pref === 'recent'));
+  assert.ok(exportOnlySkipDom.filter((s) => s.pref === 'foreign').length >= 3);
+
+  const mixedExportPref = buildBackgroundPollSchedule('3', { includeIndia: true });
+  assert.ok(mixedExportPref.filter((s) => s.pref === 'foreign').length >= 3);
+  assert.ok(mixedExportPref.some((s) => s.pref === 'recent'));
+  assert.ok(mixedExportPref.some((s) => s.pref === 'catalog'));
 
   const recSchedule = buildBackgroundPollSchedule('3', { recentFeedMode: 'recommended' });
   assert.ok(recSchedule.some((s) => s.pref === 'relevant'));
@@ -1821,6 +1830,53 @@ test('ImCoordinator applies 90s/180s WAF fallback and retains adaptive delay acr
   assert.equal(after10?.extraDelayMs, 4_000);
   assert.equal(after10?.successStreak, 0);
   coord.shutdown();
+});
+
+test('ImCoordinator drops domestic India leads on ingestion when countries exclude India', async () => {
+  const { LocalDatabase, DEFAULT_FILTER_SETTINGS } = await import('../src/db.js');
+  const { ImCoordinator } = await import('../src/relay/im-coordinator.js');
+  const db = new LocalDatabase(':memory:', ':memory:');
+  db.upsertIndiaMartAccount({
+    userId: 'usr-student-1',
+    glid: '276798683',
+    accountName: 'Export Seller',
+    ownerName: 'Seller',
+    cookies: [{ name: 'im_iss', value: 't=tok', domain: '.indiamart.com', path: '/', http_only: true, secure: true }],
+  });
+  db.updateUserSettings('usr-student-1', {
+    ...DEFAULT_FILTER_SETTINGS,
+    countries: ['United States', 'Australia'],
+    skip_domestic: false,
+    skip_foreign: false,
+  });
+
+  const emitted: Array<{ event: string; payload: unknown }> = [];
+  const sockets = {
+    emitToUser: (_u: string, event: string, payload: unknown) => {
+      emitted.push({ event, payload });
+    },
+    disconnectUserSockets: () => {},
+  } as never;
+
+  const coord = new ImCoordinator(db, sockets, {
+    autoPollIntervalMs: 0,
+    enableXmpp: false,
+    liveHtmlFetcher: async (pref) => ({
+      status: 200,
+      html:
+        pref === 'foreign'
+          ? '<script id="__BL_DISPLAY_DATA__" type="application/json">{"DisplayList":[{"ETO_OFR_ID":"IN-1","ETO_OFR_TITLE":"Ivermectin","GLUSR_COUNTRY":"India","FK_GL_COUNTRY_ISO":"IN","ETO_OFR_BUYER_IS_MOB_VERF":1},{"ETO_OFR_ID":"US-1","ETO_OFR_TITLE":"Ivermectin","GLUSR_COUNTRY":"United States","FK_GL_COUNTRY_ISO":"US","ETO_OFR_BUYER_IS_MOB_VERF":1}]}</script>'
+          : '<script id="__BL_DISPLAY_DATA__" type="application/json">{"DisplayList":[]}</script>',
+    }),
+  });
+
+  await coord.pollLiveIndiaMartForUser('usr-student-1');
+  const savedIds = (db.db.prepare('SELECT ofr_id FROM leads WHERE user_id = ?').all('usr-student-1') as Array<{ ofr_id: string }>).map(
+    (r) => r.ofr_id
+  );
+  assert.deepEqual(savedIds, ['US-1']);
+  coord.shutdown();
+  db.db.close();
 });
 
 test('ImCoordinator queues bounded page-2 catch-up after a full unseen page and resets once caught up', async () => {
