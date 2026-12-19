@@ -8,12 +8,24 @@ import type { ImCoordinator } from '../relay/im-coordinator.js';
 import type { FirebaseService } from '../firebase.js';
 import { createAuthMiddleware, type AuthedRequest } from './auth.js';
 
-function resolveGatewayBaseUrl(req: express.Request): string {
-  const configured = process.env.LEADBRIDGE_GATEWAY_URL;
-  if (configured) return configured;
-  const isTls = process.env.ENABLE_LOCAL_TLS === '1' || req.protocol === 'https';
+export function resolveGatewayBaseUrl(req: express.Request): string {
+  const configured = String(process.env.LEADBRIDGE_GATEWAY_URL ?? '').trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  const fwdProto = String(req.headers['x-forwarded-proto'] ?? '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const apiOrigin = String(process.env.LEADBRIDGE_API_ORIGIN ?? '').trim().toLowerCase();
+  const isTls =
+    process.env.ENABLE_LOCAL_TLS === '1' ||
+    req.protocol === 'https' ||
+    fwdProto === 'https' ||
+    apiOrigin.startsWith('https://');
   const scheme = isTls ? 'wss' : 'ws';
-  const host = req.get('host') || '127.0.0.1:4000';
+  const fwdHost = String(req.headers['x-forwarded-host'] ?? '')
+    .split(',')[0]
+    .trim();
+  const host = fwdHost || req.get('host') || '127.0.0.1:4000';
   return `${scheme}://${host}`;
 }
 

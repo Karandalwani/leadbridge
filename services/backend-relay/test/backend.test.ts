@@ -29,6 +29,7 @@ import {
 } from '../src/relay/im-xmpp.js';
 import { extractIndiaMartGlid, isImIssJwtExpired, parseCookieInput } from '../src/routes/autopick.js';
 import { isCloudArmor403, parseHttp1Response } from '../src/relay/tunnel-http.js';
+import { resolveGatewayBaseUrl } from '../src/routes/gateway.js';
 import {
   FrameReader,
   type FromDevice,
@@ -2148,5 +2149,54 @@ test('POST /api/autopick/cookies defers verification on Cloud Armor 403 but reje
     fs.rmSync(srv.tmpDir, { recursive: true, force: true });
     if (prevVerify === undefined) delete process.env.VERIFY_INDIAMART_LIVE;
     else process.env.VERIFY_INDIAMART_LIVE = prevVerify;
+  }
+});
+
+test('resolveGatewayBaseUrl emits wss:// behind HTTPS reverse proxy and respects LEADBRIDGE_GATEWAY_URL', () => {
+  const prevGw = process.env.LEADBRIDGE_GATEWAY_URL;
+  const prevOrigin = process.env.LEADBRIDGE_API_ORIGIN;
+  const prevTls = process.env.ENABLE_LOCAL_TLS;
+  try {
+    delete process.env.LEADBRIDGE_GATEWAY_URL;
+    delete process.env.LEADBRIDGE_API_ORIGIN;
+    delete process.env.ENABLE_LOCAL_TLS;
+
+    const fakeReq = (headers: Record<string, string>, protocol = 'http') =>
+      ({
+        protocol,
+        headers,
+        get: (name: string) => headers[name.toLowerCase()],
+      }) as never;
+
+    assert.equal(
+      resolveGatewayBaseUrl(fakeReq({ host: '127.0.0.1:4000' })),
+      'ws://127.0.0.1:4000'
+    );
+    assert.equal(
+      resolveGatewayBaseUrl(
+        fakeReq({
+          host: 'backend-relay-production.up.railway.app',
+          'x-forwarded-proto': 'https',
+        })
+      ),
+      'wss://backend-relay-production.up.railway.app'
+    );
+    process.env.LEADBRIDGE_API_ORIGIN = 'https://api.example.com';
+    assert.equal(
+      resolveGatewayBaseUrl(fakeReq({ host: 'api.example.com' })),
+      'wss://api.example.com'
+    );
+    process.env.LEADBRIDGE_GATEWAY_URL = 'wss://gw.example.com/';
+    assert.equal(
+      resolveGatewayBaseUrl(fakeReq({ host: 'internal:4000' })),
+      'wss://gw.example.com'
+    );
+  } finally {
+    if (prevGw === undefined) delete process.env.LEADBRIDGE_GATEWAY_URL;
+    else process.env.LEADBRIDGE_GATEWAY_URL = prevGw;
+    if (prevOrigin === undefined) delete process.env.LEADBRIDGE_API_ORIGIN;
+    else process.env.LEADBRIDGE_API_ORIGIN = prevOrigin;
+    if (prevTls === undefined) delete process.env.ENABLE_LOCAL_TLS;
+    else process.env.ENABLE_LOCAL_TLS = prevTls;
   }
 });
