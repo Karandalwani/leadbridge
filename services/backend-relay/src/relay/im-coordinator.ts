@@ -32,6 +32,19 @@ import {
 import { YamuxSession, type YamuxStream } from '../yamux/session.js';
 import { extractImIssCookieValue, IndiaMartXmppClient } from './im-xmpp.js';
 import type { LiveSocketHub } from './socket.js';
+import {
+  isCloudArmor403,
+  normalizeFetchResponse,
+  tunnelHttpsRequest,
+  type MinimalFetchInit,
+  type MinimalHttpResponse,
+} from './tunnel-http.js';
+
+export { isCloudArmor403 };
+export type IndiaMartHttpFetch = (
+  url: string,
+  init?: MinimalFetchInit
+) => Promise<MinimalHttpResponse>;
 
 interface ActiveGatewaySession {
   sid: string;
@@ -180,6 +193,8 @@ export class ImCoordinator {
   private readonly lastForeignPollAtByAccount = new Map<string, number>();
   private readonly initialPollDoneByAccount = new Set<string>();
   private readonly lastManualPollByAccount = new Map<string, number>();
+  private readonly cloudArmorBlockByAccount = new Map<string, number>();
+  private directCloudArmorBlockedUntilMs = 0;
   private readonly xmppByUser = new Map<string, IndiaMartXmppClient>();
   private pollTick = 0;
   private autoPollTimer: NodeJS.Timeout | null = null;
@@ -626,6 +641,15 @@ export class ImCoordinator {
 
     await this.syncAccountStateToSession(session);
     if (this.usesRealIndiaMartHttp) {
+      const acctRow = this.db.getActiveAccount(session.userId);
+      if (acctRow) {
+        this.cloudArmorBlockByAccount.delete(acctRow.glid || acctRow.id);
+        this.rateLimitByAccount.delete(acctRow.glid || acctRow.id);
+        if (acctRow.balance_details_json === '{}') {
+          void this.refreshBalanceForUser(session.userId).catch(() => {});
+        }
+        void this.pollLiveIndiaMartForUser(session.userId, { background: true }).catch(() => {});
+      }
       void this.replayRecentIncomingLeads(session).catch(() => {});
     }
   }
@@ -722,17 +746,21 @@ export class ImCoordinator {
     if ((opts?.forceSessionRefresh || isImIssExpiringSoon(cookies)) && now - lastRefresh >= 120_000) {
       this.lastSessionRefreshByAccount.set(acctRow.id, now);
       try {
-        const resp = await fetch('https://seller.indiamart.com/bltxn/?pref=foreign', {
-          headers: {
-            Cookie: cookies.map((c) => `${c.name}=${c.value}`).join('; '),
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            Referer: 'https://seller.indiamart.com/',
-          },
-          redirect: 'manual',
-          signal: AbortSignal.timeout(10_000),
-        });
+        const resp = await this.fetchIndiaMartForUser(
+          userId,
+          'https://seller.indiamart.com/bltxn/?pref=foreign',
+          {
+            headers: {
+              Cookie: cookies.map((c) => `${c.name}=${c.value}`).join('; '),
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              Referer: 'https://seller.indiamart.com/',
+            },
+            redirect: 'manual',
+            signal: AbortSignal.timeout(10_000),
+          }
+        );
         if (resp.status === 429) {
           const waitHdr = Number(resp.headers.get('retry-after'));
           const waitSec = Number.isFinite(waitHdr) && waitHdr > 0 ? Math.ceil(waitHdr) : 300;
@@ -756,7 +784,9 @@ export class ImCoordinator {
     if (!hasUserDetCookie(cookies) && now - lastUserDet >= 300_000) {
       this.lastUserDetAttemptByAccount.set(acctRow.id, now);
       try {
-        const fetchedUserDet = await fetchUserDetCookies(acctRow.glid, cookies);
+        const fetchedUserDet = await fetchUserDetCookies(acctRow.glid, cookies, (u, init) =>
+          this.fetchIndiaMartForUser(userId, u, init)
+        );
         if (fetchedUserDet.length > 0) {
           const res = mergePortalCookies(cookies, fetchedUserDet);
           cookies = res.cookies;
@@ -1088,6 +1118,77 @@ export class ImCoordinator {
     return stream;
   }
 
+  hasConnectedGateway(userId: string): boolean {
+    return this.getConnectedSessionForUser(userId) !== null;
+  }
+
+  private getConnectedSessionForUser(userId: string): ActiveGatewaySession | null {
+    const acct = this.db.getActiveAccount(userId);
+    let fallback: ActiveGatewaySession | null = null;
+    for (const s of this.sessions.values()) {
+      if (s.userId !== userId || s.yamux.closed) continue;
+      if (acct && s.accountId === acct.glid) {
+        return s;
+      }
+      if (!fallback || s.connectedAt > fallback.connectedAt) {
+        fallback = s;
+      }
+    }
+    return fallback;
+  }
+
+  /**
+   * Executes an HTTPS request to `seller.indiamart.com` routed through the user's own
+   * connected `leadbridge-gateway` Yamux `OpenFrame::Connect` stream (leaving from their
+   * Indian residential IP) when available, avoiding Cloud Armor datacenter 403/429 blocks.
+   */
+  async fetchIndiaMartForUser(
+    userId: string,
+    urlStr: string,
+    init: MinimalFetchInit = {}
+  ): Promise<MinimalHttpResponse> {
+    const session = this.getConnectedSessionForUser(userId);
+    if (session) {
+      try {
+        return await tunnelHttpsRequest(
+          (host, port) => this.openTunnelConnect(session.sid, host, port),
+          urlStr,
+          { ...init, timeoutMs: init.timeoutMs ?? 12_000 }
+        );
+      } catch (err) {
+        // If direct server egress is known to be Cloud Armor-blocked, surface the tunnel error
+        // rather than burning a guaranteed 403 request.
+        if (this.directCloudArmorBlockedUntilMs > Date.now()) {
+          throw err;
+        }
+        console.warn('[im-coordinator] gateway tunnel HTTP failed, falling back to direct fetch', {
+          sid: session.sid,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    const resp = await fetch(urlStr, {
+      method: init.method,
+      headers: init.headers,
+      body: init.body,
+      redirect: init.redirect,
+      signal: init.signal,
+    });
+    const normalized = normalizeFetchResponse(resp, false);
+    if (resp.status === 403 && !resp.headers.get('server')) {
+      const preview = await resp
+        .clone()
+        .text()
+        .then((t) => t.slice(0, 300))
+        .catch(() => '');
+      if (isCloudArmor403(resp.status, resp.headers, preview)) {
+        this.directCloudArmorBlockedUntilMs = Date.now() + 5 * 60_000;
+      }
+    }
+    return normalized;
+  }
+
   getConnectedDevices(userId?: string): Array<{
     sid: string;
     accountId: string | null;
@@ -1130,8 +1231,16 @@ export class ImCoordinator {
     if (!acctRow) return null;
 
     if (this.usesRealIndiaMartHttp) {
-      const rl = this.rateLimitByAccount.get(acctRow.glid || acctRow.id);
+      const rateLimitKey = acctRow.glid || acctRow.id;
+      const rl = this.rateLimitByAccount.get(rateLimitKey);
       if (rl && rl.untilMs > Date.now()) {
+        return null;
+      }
+      if (
+        !this.hasConnectedGateway(userId) &&
+        ((this.cloudArmorBlockByAccount.get(rateLimitKey) ?? 0) > Date.now() ||
+          this.directCloudArmorBlockedUntilMs > Date.now())
+      ) {
         return null;
       }
     }
@@ -1143,23 +1252,28 @@ export class ImCoordinator {
     if (!cookieHeader) return null;
 
     const token = process.env.INDIAMART_BALANCE_TOKEN || 'imobile@15061981';
-    const resp = await fetch('https://seller.indiamart.com/blreact/getBuyLeadBalanceData', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Cookie: cookieHeader,
-        Origin: 'https://seller.indiamart.com',
-        Referer: 'https://seller.indiamart.com/bltxn/?pref=relevant',
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      },
-      body: JSON.stringify({
-        glusrid: acctRow.glid,
-        token,
-        modid: 'MY',
-        bl_credits_curweek: '1',
-      }),
-    });
+    const resp = await this.fetchIndiaMartForUser(
+      userId,
+      'https://seller.indiamart.com/blreact/getBuyLeadBalanceData',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookieHeader,
+          Origin: 'https://seller.indiamart.com',
+          Referer: 'https://seller.indiamart.com/bltxn/?pref=relevant',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+        body: JSON.stringify({
+          glusrid: acctRow.glid,
+          token,
+          modid: 'MY',
+          bl_credits_curweek: '1',
+        }),
+        signal: AbortSignal.timeout(12_000),
+      }
+    );
 
     if (!resp.ok) {
       throw new Error(`IndiaMART balance API returned HTTP ${resp.status}`);
@@ -1487,6 +1601,17 @@ export class ImCoordinator {
       }
 
       if (opts?.background && this.usesRealIndiaMartHttp) {
+        const blockedUntil = this.cloudArmorBlockByAccount.get(rateLimitKey) ?? 0;
+        if (blockedUntil > Date.now() && !this.hasConnectedGateway(userId)) {
+          return {
+            ok: false,
+            fetchedCount: 0,
+            newCount: 0,
+            balance: null,
+            message:
+              'seller.indiamart.com blocked this cloud server IP (HTTP 403). Click "Consent & Connect" in Gateway Connector so IndiaMART requests route through your PC; real-time XMPP push stays active.',
+          };
+        }
         const adaptive = this.adaptivePollByAccount.get(rateLimitKey);
         if (adaptive && Date.now() < adaptive.nextAllowedAtMs) {
           return {
@@ -1681,7 +1806,12 @@ export class ImCoordinator {
 
         let resp: Awaited<ReturnType<LiveHtmlFetcher>>;
         try {
-          resp = await this.liveHtmlFetcher(pref, cookieHeader, fetchOpts);
+          resp =
+            this.liveHtmlFetcher === defaultIndiaMartFetcher
+              ? await defaultIndiaMartFetcher(pref, cookieHeader, fetchOpts, (url, init) =>
+                  this.fetchIndiaMartForUser(userId, url, init)
+                )
+              : await this.liveHtmlFetcher(pref, cookieHeader, fetchOpts);
         } catch (err) {
           return {
             ok: false,
@@ -1784,6 +1914,26 @@ export class ImCoordinator {
         }
 
         if (resp.status < 200 || resp.status >= 300) {
+          if (resp.status === 403 && !this.hasConnectedGateway(userId)) {
+            this.cloudArmorBlockByAccount.set(rateLimitKey, Date.now() + 2 * 60_000);
+            const msg =
+              'seller.indiamart.com blocked this cloud server IP (HTTP 403). Click "Consent & Connect" in Gateway Connector so IndiaMART requests route through your PC; real-time XMPP push stays active.';
+            if (opts?.background) {
+              this.sockets.emitToUser(userId, 'autopick-telemetry', {
+                running: Boolean(this.xmppByUser.get(userId)?.isOnline()),
+                syncing: false,
+                log: msg,
+                ts: new Date().toISOString(),
+              });
+            }
+            return {
+              ok: false,
+              fetchedCount: dedup.size,
+              newCount: 0,
+              balance: null,
+              message: msg,
+            };
+          }
           return {
             ok: false,
             fetchedCount: dedup.size,
@@ -2203,7 +2353,12 @@ function mergeCookieHeaderWithSetCookies(cookieHeader: string, setCookies: strin
     .join('; ');
 }
 
-async function fetchUserDetCookies(glid: string, cookies: PortalCookie[]): Promise<PortalCookie[]> {
+async function fetchUserDetCookies(
+  glid: string,
+  cookies: PortalCookie[],
+  httpFetch: IndiaMartHttpFetch = (u, init) =>
+    fetch(u, init).then((r) => normalizeFetchResponse(r, false))
+): Promise<PortalCookie[]> {
   const cmid = extractVisitorParam(cookies, 'cmid') || '48';
   const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
   const url = `https://seller.indiamart.com/miscreact/ajaxrequest/seller/sellerGlobal/CreateCookieUserDet?recreateUserDetCookie=0&userDetGlusrid=undefined&imeshGlusrid=${encodeURIComponent(
@@ -2212,7 +2367,7 @@ async function fetchUserDetCookies(glid: string, cookies: PortalCookie[]): Promi
     cmid
   )}&userDetLocPref=undefined&readyflag=0`;
 
-  const resp = await fetch(url, {
+  const resp = await httpFetch(url, {
     method: 'POST',
     headers: {
       'User-Agent':
@@ -2404,7 +2559,9 @@ export function shouldUseDisplayDataFastPathFirst(
 async function defaultIndiaMartFetcher(
   pref: IndiaMartFeedPref,
   cookieHeader: string,
-  fetchOpts?: LiveFetchOptions
+  fetchOpts?: LiveFetchOptions,
+  httpFetch: IndiaMartHttpFetch = (u, init) =>
+    fetch(u, init).then((r) => normalizeFetchResponse(r, false))
 ): Promise<{
   status: number;
   location?: string;
@@ -2435,7 +2592,7 @@ async function defaultIndiaMartFetcher(
   } | null> => {
     if (!glid || !payload) return null;
     try {
-      const displayResp = await fetch('https://seller.indiamart.com/blreact/getBLDisplayData', {
+      const displayResp = await httpFetch('https://seller.indiamart.com/blreact/getBLDisplayData', {
         method: 'POST',
         headers: {
           'User-Agent':
@@ -2451,7 +2608,7 @@ async function defaultIndiaMartFetcher(
           Cookie: activeCookieHeader,
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(8_000),
+        signal: AbortSignal.timeout(10_000),
       });
       collectedSetCookies.push(...getSetCookieList(displayResp.headers));
       const retryHdr = displayResp.headers.get('retry-after');
@@ -2460,6 +2617,12 @@ async function defaultIndiaMartFetcher(
       }
       if (displayResp.status === 401 || displayResp.status === 402) {
         return { status: displayResp.status, retryAfterHeader: retryHdr, htmlChunk: '' };
+      }
+      if (displayResp.status === 403 && !displayResp.viaGateway) {
+        const preview = await displayResp.text().catch(() => '');
+        if (isCloudArmor403(displayResp.status, displayResp.headers, preview)) {
+          return { status: 403, retryAfterHeader: retryHdr, htmlChunk: preview };
+        }
       }
       if (!displayResp.ok) return null;
 
@@ -2541,7 +2704,13 @@ async function defaultIndiaMartFetcher(
   if (glid && shouldUseDisplayDataFastPathFirst(pref)) {
     const fast = await fetchDisplayData(cookieHeader);
     if (fast) {
-      if (fast.status === 429 || fast.status === 401 || fast.status === 402 || fast.authErrorHtml) {
+      if (
+        fast.status === 429 ||
+        fast.status === 401 ||
+        fast.status === 402 ||
+        fast.status === 403 ||
+        fast.authErrorHtml
+      ) {
         return {
           status: fast.status,
           retryAfterHeader: fast.retryAfterHeader,
@@ -2560,7 +2729,7 @@ async function defaultIndiaMartFetcher(
     }
   }
 
-  const resp = await fetch(`https://seller.indiamart.com/bltxn/?pref=${refererPref}`, {
+  const resp = await httpFetch(`https://seller.indiamart.com/bltxn/?pref=${refererPref}`, {
     headers: {
       Cookie: cookieHeader,
       'User-Agent':
@@ -2572,7 +2741,7 @@ async function defaultIndiaMartFetcher(
     signal: AbortSignal.timeout(10_000),
   });
   collectedSetCookies.push(...getSetCookieList(resp.headers));
-  let html = resp.ok || resp.status === 429 ? await resp.text() : '';
+  let html = resp.ok || resp.status === 429 || resp.status === 403 ? await resp.text() : '';
   let effectiveStatus = resp.status;
   let retryAfterHeader = resp.headers.get('retry-after');
 

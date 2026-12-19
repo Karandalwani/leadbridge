@@ -14,6 +14,7 @@ import {
 } from '../db.js';
 import type { ImCoordinator } from '../relay/im-coordinator.js';
 import type { LiveSocketHub } from '../relay/socket.js';
+import { isCloudArmor403 } from '../relay/tunnel-http.js';
 import type { FilterSettings, PortalCookie } from '../yamux/frames.js';
 import type { FirebaseService } from '../firebase.js';
 import {
@@ -106,6 +107,29 @@ export function extractIndiaMartGlid(cookies: PortalCookie[]): {
   return { hasImIss, glid, ownerName };
 }
 
+export function isImIssJwtExpired(cookies: PortalCookie[], nowMs = Date.now()): boolean {
+  const raw = cookies.find((c) => c.name.trim() === 'im_iss')?.value ?? '';
+  if (!raw.trim()) return true;
+  let decoded = raw.trim();
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    // keep raw
+  }
+  const token = decoded.replace(/^t=/i, '').trim();
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      exp?: unknown;
+    };
+    const exp = Number(payload.exp);
+    return Number.isFinite(exp) && exp > 0 && exp * 1000 <= nowMs;
+  } catch {
+    return false;
+  }
+}
+
 export function createAutopickRouter(
   db: LocalDatabase,
   coordinator: ImCoordinator,
@@ -130,40 +154,82 @@ export function createAutopickRouter(
         return;
       }
 
+      let deferredToGateway = false;
       if (process.env.VERIFY_INDIAMART_LIVE === '1') {
         try {
           const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-          const probe = await fetch('https://seller.indiamart.com/bltxn/?pref=relevant', {
-            headers: {
-              Cookie: cookieHeader,
-              'User-Agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            },
-            redirect: 'manual',
-          });
+          const probe = await coordinator.fetchIndiaMartForUser(
+            req.user!.id,
+            'https://seller.indiamart.com/bltxn/?pref=relevant',
+            {
+              headers: {
+                Cookie: cookieHeader,
+                'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                Accept:
+                  'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'sec-ch-ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+                'sec-ch-ua-mobile': '?0',
+                'sec-ch-ua-platform': '"Windows"',
+                'sec-fetch-dest': 'document',
+                'sec-fetch-mode': 'navigate',
+                'sec-fetch-site': 'same-origin',
+                'upgrade-insecure-requests': '1',
+                Referer: 'https://seller.indiamart.com/',
+              },
+              redirect: 'manual',
+              signal: AbortSignal.timeout(10_000),
+            }
+          );
           const loc = (probe.headers.get('location') ?? '').toLowerCase();
-          if (
-            probe.status >= 400 ||
-            (probe.status >= 300 && (loc.includes('login') || loc.includes('signin') || loc.includes('seller.indiamart.com/')))
-          ) {
+          const isLoginRedirect =
+            probe.status >= 300 &&
+            probe.status < 400 &&
+            (loc.includes('login') ||
+              loc.includes('signin') ||
+              loc.includes('succ_url=') ||
+              /^https?:\/\/seller\.indiamart\.com\/?(?:[?#].*)?$/.test(loc));
+          if (probe.status >= 400 || isLoginRedirect) {
             const bodyPreview = await probe
               .text()
               .then((t) => t.slice(0, 220).replace(/\s+/g, ' '))
               .catch(() => '');
-            console.warn('[autopick/cookies] live probe failed', {
-              status: probe.status,
-              server: probe.headers.get('server'),
-              via: probe.headers.get('via'),
-              contentType: probe.headers.get('content-type'),
-              location: loc || null,
-              bodyPreview,
-            });
-            res.status(400).json({
-              verified: false,
-              code: 'verify_failed',
-              message: `Live IndiaMART session verification failed (HTTP ${probe.status}${loc ? ` -> ${loc}` : ''})`,
-            });
-            return;
+            if (
+              !probe.viaGateway &&
+              isCloudArmor403(probe.status, probe.headers, bodyPreview)
+            ) {
+              if (isImIssJwtExpired(cookies)) {
+                res.status(400).json({
+                  verified: false,
+                  code: 'verify_failed',
+                  message:
+                    'Your IndiaMART session token (im_iss) appears expired. Please sign in to IndiaMART again.',
+                });
+                return;
+              }
+              deferredToGateway = true;
+              console.warn(
+                '[autopick/cookies] cloud egress hit Cloud Armor 403; accepting WebView2 session pending gateway-tunneled verification',
+                { userId: req.user!.id, glid, status: probe.status }
+              );
+            } else {
+              console.warn('[autopick/cookies] live probe failed', {
+                viaGateway: probe.viaGateway,
+                status: probe.status,
+                server: probe.headers.get('server'),
+                via: probe.headers.get('via'),
+                contentType: probe.headers.get('content-type'),
+                location: loc || null,
+                bodyPreview,
+              });
+              res.status(400).json({
+                verified: false,
+                code: 'verify_failed',
+                message: `Live IndiaMART session verification failed (HTTP ${probe.status}${loc ? ` -> ${loc}` : ''})`,
+              });
+              return;
+            }
           }
         } catch (err) {
           res.status(502).json({
@@ -187,7 +253,7 @@ export function createAutopickRouter(
         coordinator.stopXmppForUser(req.user!.id);
       }
 
-      if (process.env.VERIFY_INDIAMART_LIVE === '1') {
+      if (process.env.VERIFY_INDIAMART_LIVE === '1' && !deferredToGateway) {
         try {
           await coordinator.refreshBalanceForUser(req.user!.id);
           acct = db.getActiveAccount(req.user!.id) ?? acct;
@@ -199,6 +265,7 @@ export function createAutopickRouter(
       const balanceDetails = JSON.parse(acct.balance_details_json || '{}');
       const payload = {
         verified: true,
+        ...(deferredToGateway ? { verificationMode: 'deferred_to_gateway' } : {}),
         status: acct.status,
         imAccountId: acct.id,
         glid: acct.glid,
@@ -216,7 +283,7 @@ export function createAutopickRouter(
       sockets.emitToUser(req.user!.id, 'account-details-update', payload);
       await coordinator.syncAccountStateForUser(req.user!.id, { refreshGateway: true });
 
-      if (process.env.VERIFY_INDIAMART_LIVE === '1') {
+      if (process.env.VERIFY_INDIAMART_LIVE === '1' && !deferredToGateway) {
         void coordinator.pollLiveIndiaMartForUser(req.user!.id, { background: true }).catch(() => {});
       }
 

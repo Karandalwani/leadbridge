@@ -27,7 +27,8 @@ import {
   buildXmppPostBindStanzas,
   parseBuyLeadStanza,
 } from '../src/relay/im-xmpp.js';
-import { extractIndiaMartGlid, parseCookieInput } from '../src/routes/autopick.js';
+import { extractIndiaMartGlid, isImIssJwtExpired, parseCookieInput } from '../src/routes/autopick.js';
+import { isCloudArmor403, parseHttp1Response } from '../src/relay/tunnel-http.js';
 import {
   FrameReader,
   type FromDevice,
@@ -1961,5 +1962,191 @@ test('installer upload requires admin secret and serves /download page and binar
     fs.rmSync(tmpDir, { recursive: true, force: true });
     if (prevSecret === undefined) delete process.env.LEADBRIDGE_ADMIN_SECRET;
     else process.env.LEADBRIDGE_ADMIN_SECRET = prevSecret;
+  }
+});
+
+test('isCloudArmor403 and isImIssJwtExpired classify Cloud Armor blocks accurately', () => {
+  const armorHeaders = new Headers({ 'content-type': 'text/html; charset=UTF-8' });
+  const armorBody =
+    '<!doctype html><meta charset="utf-8"><meta name=viewport content="width=device-width, initial-scale=1"><title>403</title>403 Forbidden';
+  assert.equal(isCloudArmor403(403, armorHeaders, armorBody), true);
+
+  const apacheHeaders = new Headers({
+    'content-type': 'text/html; charset=UTF-8',
+    server: 'Apache',
+  });
+  assert.equal(isCloudArmor403(403, apacheHeaders, armorBody), false);
+  assert.equal(isCloudArmor403(403, new Headers({ 'content-type': 'application/json' }), armorBody), false);
+  assert.equal(isCloudArmor403(401, armorHeaders, armorBody), false);
+
+  const mkJwt = (expSec: number) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
+    const p = Buffer.from(JSON.stringify({ exp: expSec })).toString('base64url');
+    return `t=${h}.${p}.sig`;
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+  assert.equal(
+    isImIssJwtExpired([
+      { name: 'im_iss', value: mkJwt(nowSec + 3600), domain: '.indiamart.com', path: '/', http_only: true, secure: true },
+    ]),
+    false
+  );
+  assert.equal(
+    isImIssJwtExpired([
+      { name: 'im_iss', value: mkJwt(nowSec - 60), domain: '.indiamart.com', path: '/', http_only: true, secure: true },
+    ]),
+    true
+  );
+
+  // Chunked HTTP/1.1 response with multiple Set-Cookie headers
+  const rawChunked = Buffer.from(
+    [
+      'HTTP/1.1 200 OK',
+      'Content-Type: application/json',
+      'Transfer-Encoding: chunked',
+      'Set-Cookie: a=1; Path=/',
+      'Set-Cookie: b=2; Path=/',
+      '',
+      'a',
+      '{"ok":true',
+      '1',
+      '}',
+      '0',
+      '',
+      '',
+    ].join('\r\n'),
+    'utf8'
+  );
+  const parsed = parseHttp1Response(rawChunked);
+  assert.equal(parsed.status, 200);
+  assert.equal(parsed.body.toString('utf8'), '{"ok":true}');
+  const setCookies = (parsed.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+  assert.equal(setCookies.length, 2);
+});
+
+test('POST /api/autopick/cookies defers verification on Cloud Armor 403 but rejects expired JWT and Apache 403', async () => {
+  const prevVerify = process.env.VERIFY_INDIAMART_LIVE;
+  process.env.VERIFY_INDIAMART_LIVE = '1';
+  const srv = await startTestServer({ autoPollIntervalMs: 0, enableXmpp: false });
+
+  try {
+    srv.db.upsertFirebaseUser({
+      uid: 'usr-ca403-1',
+      email: 'ca403@test.local',
+      name: 'CA User',
+      subscription_status: 'active',
+      plan: 'commercial',
+      syncSubscription: true,
+    });
+    const token = srv.db.createSession('usr-ca403-1');
+    const futureExp = Math.floor(Date.now() / 1000) + 3600;
+    const pastExp = Math.floor(Date.now() / 1000) - 60;
+    const mkJwt = (exp: number) => {
+      const h = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
+      const p = Buffer.from(JSON.stringify({ exp })).toString('base64url');
+      return `t=${h}.${p}.sig`;
+    };
+
+    const armorBody =
+      '<!doctype html><meta charset="utf-8"><title>403</title>403 Forbidden';
+    let fakeServerHeader: string | null = null;
+    let fakeViaGateway = false;
+    srv.coordinator.fetchIndiaMartForUser = async () => ({
+      status: 403,
+      ok: false,
+      viaGateway: fakeViaGateway,
+      headers: new Headers({
+        'content-type': 'text/html; charset=UTF-8',
+        ...(fakeServerHeader ? { server: fakeServerHeader } : {}),
+      }),
+      text: async () => armorBody,
+      json: async () => {
+        throw new Error('not json');
+      },
+    });
+
+    // 1. Expired JWT + Cloud Armor 403 => rejected (400)
+    const expRes = await fetch(`${srv.baseUrl}/api/autopick/cookies`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        cookies: [
+          { name: 'im_iss', value: mkJwt(pastExp) },
+          { name: 'ImeshVisitor', value: 'glid=55443322|fn=Test' },
+        ],
+      }),
+    });
+    assert.equal(expRes.status, 400);
+
+    // 2. Origin Apache 403 => rejected (400)
+    fakeServerHeader = 'Apache';
+    const apacheRes = await fetch(`${srv.baseUrl}/api/autopick/cookies`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        cookies: [
+          { name: 'im_iss', value: mkJwt(futureExp) },
+          { name: 'ImeshVisitor', value: 'glid=55443322|fn=Test' },
+        ],
+      }),
+    });
+    assert.equal(apacheRes.status, 400);
+
+    // 3. Gateway-tunneled 403 => rejected (400)
+    fakeServerHeader = null;
+    fakeViaGateway = true;
+    const gwRes = await fetch(`${srv.baseUrl}/api/autopick/cookies`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        cookies: [
+          { name: 'im_iss', value: mkJwt(futureExp) },
+          { name: 'ImeshVisitor', value: 'glid=55443322|fn=Test' },
+        ],
+      }),
+    });
+    assert.equal(gwRes.status, 400);
+
+    // 4. Direct Cloud Armor 403 + valid unexpired JWT => accepted deferred to gateway (200)
+    fakeViaGateway = false;
+    const okRes = await fetch(`${srv.baseUrl}/api/autopick/cookies`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        cookies: [
+          { name: 'im_iss', value: mkJwt(futureExp) },
+          { name: 'ImeshVisitor', value: 'glid=55443322|fn=Test' },
+        ],
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    const json = (await okRes.json()) as {
+      verified: boolean;
+      verificationMode?: string;
+      glid: string;
+    };
+    assert.equal(json.verified, true);
+    assert.equal(json.verificationMode, 'deferred_to_gateway');
+    assert.equal(json.glid, '55443322');
+  } finally {
+    srv.coordinator.shutdown();
+    srv.sockets.io.close();
+    srv.server.close();
+    srv.db.db.close();
+    fs.rmSync(srv.tmpDir, { recursive: true, force: true });
+    if (prevVerify === undefined) delete process.env.VERIFY_INDIAMART_LIVE;
+    else process.env.VERIFY_INDIAMART_LIVE = prevVerify;
   }
 });
