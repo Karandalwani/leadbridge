@@ -20,7 +20,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:4000 ws://127.0.0.1:4000 https://127.0.0.1:4000 wss://127.0.0.1:4000 http://127.0.0.1:1420 ws://127.0.0.1:1420 http://localhost:1420 ws://localhost:1420 https://*.leadbridge.app wss://*.leadbridge.app; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:4000 ws://127.0.0.1:4000 https://127.0.0.1:4000 wss://127.0.0.1:4000 http://127.0.0.1:1420 ws://127.0.0.1:1420 http://localhost:1420 ws://localhost:1420 https://*.leadbridge.app wss://*.leadbridge.app https://backend-relay-production.up.railway.app wss://backend-relay-production.up.railway.app; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {

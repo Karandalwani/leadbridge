@@ -6,7 +6,8 @@ target
 node_modules
 **/node_modules
 **/dist
-apps/desktop
+apps/desktop/*
+!apps/desktop/package.json
 crates
 scripts
 *.log
